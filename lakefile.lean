@@ -25,7 +25,7 @@ def cryptoShimLinkArgs (nyxisDir : System.FilePath) : Array String :=
   else #[s!"-Wl,-rpath,{nyxisDir / ".lake" / "vendor" / "lean-libcrypto" / ".lake" / "build" / "lib"}"]
 
 package nyxis where
-  version := v!"0.1.11"
+  version := v!"0.2.0"
   moreLinkArgs := postgresLinkArgs ++ cryptoShimLinkArgs __dir__
 
 require Cedar from git "https://github.com/cedar-policy/cedar-spec" @
@@ -38,6 +38,12 @@ require «jose-libcrypto» from ".lake/vendor/jose-libcrypto"
 
 @[default_target]
 lean_lib Nyxis
+
+-- The operator's initialization, review, migration and adoption of a database from the approved source files
+-- (`Nyxis.Internal.MigrateCli`; separate from HTTP and not linked into any server).
+@[default_target]
+lean_exe nyxisMigrate where
+  root := `Nyxis.Internal.MigrateCli
 
 -- The policy fixture that Test/Policy.lean embeds at build time. Rebuild Test after changing it.
 input_file testPolicies where
@@ -109,6 +115,25 @@ lean_exe checkPostgresValues where
 @[default_target]
 lean_exe checkExternalCalls where
   root := `Test.ExternalCalls
+
+-- A test server for the real-DB integration check of receiving signed notifications from external services (called by
+-- scripts/check-receive.py, which sets up local Supabase and sends the notifications over HTTP).
+@[default_target]
+lean_exe serveReceive where
+  root := `Test.Receive
+
+-- Real-DB integration check of initialization and migration (called by scripts/check-migrate.py, which creates a new
+-- local database and applies a series of test sources to it).
+@[default_target]
+lean_exe checkMigrate where
+  root := `Test.Migrate
+
+-- The real startup (`ApprovedServer.serve`) on test sources with a table, a `sync` and an `async` external API call and a
+-- receiving service, for the integration check of what the core writes to its log (started by scripts/check-logging.py,
+-- which sets up local Supabase, a mock JWKS and API over TLS, and sends the requests over HTTP).
+@[default_target]
+lean_exe serveLogging where
+  root := `Test.Logging
 
 -- Real-DB integration check of the outbox and internal loop for external API calls (`async`) (scripts/check-outbox.py
 -- sets up local Supabase and the mock API and calls it in three forms: provision / enqueue / loop; loop uses 2

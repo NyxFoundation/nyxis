@@ -552,4 +552,46 @@ action "readDoc" appliesTo { principal: [User, Anonymous], resource: [Doc] };
 -- A parent type that itself has parents (multi-level) is also rejected for membership rows
 #guard rejectedWith (memBase.replace "entity Team = { \"org\": Org };" "@parents(\"org\")\nentity Team in [Org] = { \"org\": Org };") "multi-level parents"
 
+/-! ## The readers over lists of characters
+
+The readers of annotation texts (`splitText`, `wordsOf`, `wordsBy`, `trimmed`, `withoutTrailingSlashes`, `natOfChars`,
+`intOfChars`) and `CedarLex.endPos` are written over lists of characters. On every string over a small alphabet up to a
+fixed length they return what the standard library's functions return (an evaluation, not a proof). -/
+
+/-- All lists over `alphabet` of length at most `n`. -/
+def listsUpTo (alphabet : List Char) : Nat → List (List Char)
+  | 0 => [[]]
+  | n + 1 =>
+    let shorter := listsUpTo alphabet n
+    shorter ++ (shorter.filter (·.length == n)).flatMap fun s => alphabet.map (· :: s)
+
+/-- Whether `same` holds for every string over `alphabet` of length at most `n`. -/
+def agreeOn (alphabet : List Char) (n : Nat) (same : String → Bool) : Bool :=
+  (listsUpTo alphabet n).all fun cs => same (String.ofList cs)
+
+#guard agreeOn [' ', '\t', '\n', '\r', 'a', 'b'] 5 fun s =>
+  Nyxis.CedarSchema.wordsOf s == (((s.replace "\t" " ").replace "\n" " ").splitOn " ").filter (· != "")
+#guard agreeOn [' ', '\t', '\n', 'a'] 6 fun s =>
+  Nyxis.CedarSchema.wordsBy (fun c => c == ' ' || c == '\t') s == ((s.replace "\t" " ").splitOn " ").filter (· != "")
+#guard agreeOn [' ', '\t', '\n', '\r', '\x0b', '\x0c', 'a', '\u00a0'] 4 fun s =>
+  Nyxis.CedarSchema.trimmed s == s.trimAscii.toString
+#guard agreeOn ['/', 'a', ' '] 8 fun s =>
+  Nyxis.CedarSchema.withoutTrailingSlashes s == (s.dropEndWhile (· == '/')).toString
+#guard agreeOn ['-', '>', 'a'] 7 fun s => Nyxis.CedarSchema.splitText s "->" == s.splitOn "->"
+#guard agreeOn [':', 'a'] 10 fun s => Nyxis.CedarSchema.splitText s "::" == s.splitOn "::"
+#guard ["{", "(", ")", ",", "/", ";", ":", " "].all fun sep =>
+  agreeOn [sep.front, 'a', 'b'] 6 fun s => Nyxis.CedarSchema.splitText s sep == s.splitOn sep
+#guard agreeOn ['0', '1', '9', '_', 'a', '-'] 5 fun s => Nyxis.CedarSchema.natOfChars s.toList == s.toNat?
+#guard agreeOn ['0', '1', '9', '_', 'a', '-'] 5 fun s => Nyxis.CedarSchema.intOfChars s.toList == s.toInt?
+#guard agreeOn ['\n', '\r', 'a'] 7 fun s =>
+  let lines := s.splitOn "\n"
+  Nyxis.CedarLex.endPos s == ⟨lines.length, (lines.getLast?.map String.length).getD 0 + 1⟩
+
+-- A `Long` default: a decimal integer in the range of `Long`, without a leading zero, `+` or `_`
+#guard ["9223372036854775807", "-9223372036854775808", "0", "-0", "17"].all fun text =>
+  (Nyxis.CedarSchema.defaultValue (.path ["Long"]) text).toOption == text.toInt?.bind fun n =>
+    (Int64.ofInt? n).map fun i => .prim (.int i)
+#guard ["9223372036854775808", "-9223372036854775809", "007", "-", "", "1_0", "+1", "1a"].all fun text =>
+  (Nyxis.CedarSchema.defaultValue (.path ["Long"]) text).toOption.isNone
+
 end Test.Schema

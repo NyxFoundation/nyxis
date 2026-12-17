@@ -6,9 +6,10 @@ import Nyxis.Internal.PostgresValue
 /-!
 # Test.ExternalCalls — real-DB integration checks of external API calls (`sync`) against a mock API
 
-Places, in a core-only test source (a string; not an application file), three `@external` destinations — `Pay` (a base
-URL and `bearer NYXIS_EXT_PAY`), `Maps` (a base URL and `header X-API-Key NYXIS_EXT_MAPS`), and `Hook` (no `base`, no
-authentication; `url: column`) — together with `call` actions, and checks the following against real PostgreSQL (local
+Places, in a core-only test source (a string; not an application file), four `@external` destinations — `Pay` (a base
+URL and `bearer NYXIS_EXT_PAY`), `Maps` (a base URL and `header X-API-Key NYXIS_EXT_MAPS`), `Hook` (no `base`, no
+authentication; `url: column`), and `Bill` (a base URL, `bearer NYXIS_EXT_PAY`, `body: form` and
+`idempotency: Idempotency-Key`) — together with `call` actions, and checks the following against real PostgreSQL (local
 Supabase) and a mock HTTPS API that `scripts/check-external-calls.py` starts locally (`https://localhost:<port>`; a
 temporary self-signed certificate is trusted only by the child via `CURL_CA_BUNDLE`), through the connection path the
 real server uses, `PostgresRun.handleStaged` (per call: point lookup → decision → send → continuation → COMMIT):
@@ -19,12 +20,19 @@ real server uses, `PostgresRun.handleStaged` (per call: point lookup → decisio
   `bearer` and `header`; the mock API checks it).
 - A 2xx response is leniently decoded into the declared type and passed to the handler as a value: extra keys are
   dropped, and a missing declared key or a type mismatch (including a type mismatch of a nested optional key, and a body
-  that is not JSON) turns the whole request into a fixed 502, rolling back updates made earlier in the same request.
+  that is not JSON, that holds the same key twice in one object, or that holds a `\u` escape that is an unpaired
+  surrogate) turns the whole request into a fixed 502, rolling back updates made earlier in the same request.
 - A non-2xx response is passed to the handler as the status code and body (the transaction continues), and a transport
   failure (deadline, body limit) is an exception (503 at the entry point) and is rolled back.
 - With `GET` no body is sent. A `url: column` destination is sent to only for an `https://` URL in the row.
 - The value of the authentication header (a secret) appears neither in responses nor in exception messages (the Python
   side also checks the output other than the mock API).
+- A destination declared `body: form` receives the declared columns and proposed values as
+  `application/x-www-form-urlencoded`, and a destination declared `idempotency: <header-name>` receives that header with
+  a value determined from the request's unique ID: different for different requests and for two calls of one request
+  (the Python side checks the mock API's record; the other destinations receive JSON and no such header).
+- In a 2xx response, a `null` under a key declared optional is decoded as the key being absent, and a `null` under a
+  required key is still a fixed 502.
 
 Takes from environment variables a fresh DB pointed to by `NYXIS_DATABASE_URL`, `NYXIS_CHECK_EXTERNAL_PORT` (the mock
 API's port), and `NYXIS_EXT_PAY` / `NYXIS_EXT_MAPS` (the destination keys). HTTP and JWT are not involved (an
@@ -47,6 +55,8 @@ def schemaText (base : String) : String :=
   "entity Maps;\n" ++
   "@external(\"auth: none\")\n" ++
   "entity Hook;\n" ++
+  "@external(\"base: " ++ base ++ "/bill; auth: bearer NYXIS_EXT_PAY; body: form; idempotency: Idempotency-Key\")\n" ++
+  "entity Bill;\n" ++
   "entity Order = { \"owner\": User, \"amount\": Long, \"note\": String, \"status\": String, \"endpoint\": String };\n" ++
   "@effect(\"read Order\")\n" ++
   "action \"readOrder\" appliesTo { principal: [User, Anonymous], resource: [Order] };\n" ++
@@ -61,12 +71,16 @@ def schemaText (base : String) : String :=
   "@effect(\"call Maps GET /geocode/{key} Order() sync -> { lat: Long, tags: Set<String>, ok: Bool }\")\n" ++
   "action \"geocodeOrder\" appliesTo { principal: [User], resource: [Order] };\n" ++
   "@effect(\"call Hook POST url: endpoint Order(note) sync -> { ok: Bool }\")\n" ++
-  "action \"pingHook\" appliesTo { principal: [User], resource: [Order] };\n"
+  "action \"pingHook\" appliesTo { principal: [User], resource: [Order] };\n" ++
+  "@effect(\"call Bill POST /v1/subscriptions/{key} Order(amount, note) sync -> { id: String, plan?: String, trial_end?: Long }\")\n" ++
+  "action \"subscribeOrder\" appliesTo { principal: [User], resource: [Order], context: { \"values\": { \"plan\": String } } };\n" ++
+  "@effect(\"call Bill GET /v1/subscriptions/{key} Order() sync -> { id: String, plan?: String }\")\n" ++
+  "action \"checkSubscription\" appliesTo { principal: [User], resource: [Order] };\n"
 
 def policiesText : String :=
   "permit (principal is User, action == Action::\"createOrder\", resource is Order)\n" ++
   "  when { context.values.owner == principal };\n" ++
-  "permit (principal is User, action in [Action::\"readOrder\", Action::\"markOrder\", Action::\"checkCharge\", Action::\"geocodeOrder\"], resource is Order)\n" ++
+  "permit (principal is User, action in [Action::\"readOrder\", Action::\"markOrder\", Action::\"checkCharge\", Action::\"geocodeOrder\", Action::\"subscribeOrder\", Action::\"checkSubscription\"], resource is Order)\n" ++
   "  when { resource.owner == principal };\n" ++
   "permit (principal is User, action == Action::\"chargeOrder\", resource is Order)\n" ++
   "  when { resource.owner == principal && context.values.currency == \"jpy\" };\n" ++
@@ -111,6 +125,13 @@ def chargeMarked (id : Key) (currency : String) : Handler Http.Response := do
   let _ ← Handler.callAction (act "markOrder") id (row [("status", str "charging")])
   plain <$> Handler.callAction (act "chargeOrder") id (row [("currency", str currency)])
 
+/-- Call the subscription twice in one request (two `sync` calls to a destination with an idempotency header: the two
+    keys must differ). Responds with the second result. -/
+def subscribeTwice (id : Key) : Handler Http.Response := do
+  let first ← Handler.callAction (act "subscribeOrder") id (row [("plan", str "first")])
+  if let .called _ := first then plain <$> Handler.callAction (act "subscribeOrder") id (row [("plan", str "second")])
+  else pure (plain first)
+
 def router (base : String) : Http.Router := fun method path =>
   match method, (path.splitOn "/").filter (· ≠ "") with
   | .post, ["orders", id] => some fun p _ req =>
@@ -125,6 +146,10 @@ def router (base : String) : Http.Router := fun method path =>
   | .get, ["orders", id, "charge"] => some fun _ _ _ => plain <$> Handler.callAction (act "checkCharge") id
   | .get, ["orders", id, "geocode"] => some fun _ _ _ => plain <$> Handler.callAction (act "geocodeOrder") id
   | .post, ["orders", id, "ping"] => some fun _ _ _ => plain <$> Handler.callAction (act "pingHook") id
+  | .post, ["orders", id, "subscribe"] => some fun _ _ req =>
+      plain <$> Handler.callAction (act "subscribeOrder") id (row [("plan", str req.body)])
+  | .post, ["orders", id, "subscribe-twice"] => some fun _ _ _ => subscribeTwice id
+  | .get, ["orders", id, "subscription"] => some fun _ _ _ => plain <$> Handler.callAction (act "checkSubscription") id
   | _, _ => none
 
 /-! ## Checks -/
@@ -143,11 +168,15 @@ structure Context where
   secrets : List String
   passed : IO.Ref Nat
 
+/-- The server-generated values of a request with the unique ID `id` (in real operation `Generated.fresh` decides a new
+    ID per request). -/
+def genOf (id : String) : Generated := { gen with id }
+
 def Context.attempt (ctx : Context) (p : Principal) (method : Std.Http.Method) (path : String)
-    (body : String) : IO (Except String Http.Response) := do
+    (body : String) (requestId : String := gen.id) : IO (Except String Http.Response) := do
   try
-    let response ← PostgresRun.handleStaged ctx.conninfo ctx.app ctx.shape ctx.external
-      ⟨p, gen, { method, path, body }, [], none⟩
+    let response ← PostgresRun.handleStaged PostgresRun.ungated ctx.conninfo ctx.app ctx.shape ctx.external
+      ⟨p, genOf requestId, { method, path, body }, [], none⟩
     pure (.ok response)
   catch e => pure (.error (toString e))
 
@@ -156,8 +185,9 @@ def Context.leaks (ctx : Context) (text : String) : Bool :=
 
 /-- Check the status code and (if given) the body of one request. Also checks that no key appears in the body. -/
 def Context.expect (ctx : Context) (name : String) (p : Principal) (method : Std.Http.Method)
-    (path : String) (status : Nat) (body : String := "") (expected : Option String := none) : IO Unit := do
-  let .ok response ← ctx.attempt p method path body
+    (path : String) (status : Nat) (body : String := "") (expected : Option String := none)
+    (requestId : String := gen.id) : IO Unit := do
+  let .ok response ← ctx.attempt p method path body requestId
     | throw (IO.userError s!"{name}: request failed with an exception (expected status {status})")
   unless response.status.toCode.toNat == status do
     throw (IO.userError s!"{name}: status {response.status.toCode} (expected {status})")
@@ -190,7 +220,8 @@ def Context.status (ctx : Context) (name : String) (id : String) (expected : Str
   IO.println s!"ok {name}: status={expected}"
 
 def orders : List String :=
-  ["o-ok", "o-extra", "o-missing", "o-wrong", "o-nested", "o-text", "o-402", "o-500", "o-slow", "o-large", "o-hook"]
+  ["o-ok", "o-extra", "o-missing", "o-wrong", "o-nested", "o-text", "o-dup", "o-lone", "o-402", "o-500", "o-slow",
+    "o-large", "o-hook"]
 
 def run (ctx : Context) (base : String) : IO Unit := do
   -- Prepare the rows (no calls).
@@ -216,10 +247,10 @@ def run (ctx : Context) (base : String) : IO Unit := do
   -- Extra keys (top level and nested) are dropped; declared optional keys remain.
   ctx.expect "charge o-extra (extra keys dropped)" alice .post "/orders/o-extra/charge" 200 "jpy"
     (some "{\"id\":\"ch_2\",\"meta\":{\"n\":5},\"status\":\"succeeded\"}")
-  -- A missing declared key, a type mismatch, a nested type mismatch, or a non-JSON body is a fixed 502, rolling back
-  -- the earlier update as well.
+  -- A missing declared key, a type mismatch, a nested type mismatch, a non-JSON body, an object with the same key
+  -- twice, or a `\u` escape that is an unpaired surrogate is a fixed 502, rolling back the earlier update as well.
   for (id, what) in [("o-missing", "missing key"), ("o-wrong", "wrong type"), ("o-nested", "nested wrong type"),
-      ("o-text", "not json")] do
+      ("o-text", "not json"), ("o-dup", "same key twice"), ("o-lone", "unpaired surrogate")] do
     ctx.expect s!"charge-marked {id} ({what}) is 502" alice .post s!"/orders/{id}/charge-marked" 502 "jpy"
       (some "external response invalid")
     ctx.status s!"{id} rolled back" id "new"
@@ -243,6 +274,24 @@ def run (ctx : Context) (base : String) : IO Unit := do
   ctx.expect "ping o-hook (url column, no auth)" alice .post "/orders/o-hook/ping" 200 "" (some "{\"ok\":true}")
   -- The policy's `like "https://localhost:*"` denies the http:// destination (no send).
   ctx.expect "ping o-plain (policy denies the http:// endpoint: no send)" alice .post "/orders/o-plain/ping" 403
+  -- A `body: form` destination with an idempotency header (the Python side checks the mock API's record: the
+  -- Content-Type, the form-encoded text, and the header's values). Denied calls cause no send.
+  ctx.expect "subscribe denied: not the owner" bob .post "/orders/o-ok/subscribe" 403 "pro"
+  ctx.expect "check subscription denied: not the owner" bob .get "/orders/o-ok/subscription" 403
+  -- Optional keys that are `null` in the response are absent in the decoded value (extra `null` keys are dropped).
+  ctx.expect "subscribe o-ok (form body; null optional keys are absent)" alice .post "/orders/o-ok/subscribe" 200
+    "pro plan/α&b=c" (some "{\"id\":\"sub_1\"}") (requestId := "10000000-0000-4000-8000-00000000000a")
+  ctx.expect "subscribe o-extra (optional keys present)" alice .post "/orders/o-extra/subscribe" 200 "basic"
+    (some "{\"id\":\"sub_2\",\"plan\":\"pro\",\"trial_end\":1700000000}")
+    (requestId := "10000000-0000-4000-8000-00000000000b")
+  -- A `null` under a required key is still a mismatch: a fixed 502.
+  ctx.expect "subscribe o-missing (null required key) is 502" alice .post "/orders/o-missing/subscribe" 502 "basic"
+    (some "external response invalid") (requestId := "10000000-0000-4000-8000-00000000000c")
+  -- Two calls in one request, then a GET (no body; the idempotency header is still sent).
+  ctx.expect "subscribe-twice o-hook (two calls in one request)" alice .post "/orders/o-hook/subscribe-twice" 200 ""
+    (some "{\"id\":\"sub_4\"}") (requestId := "10000000-0000-4000-8000-00000000000d")
+  ctx.expect "check subscription o-ok (GET, null optional key is absent)" alice .get "/orders/o-ok/subscription" 200 ""
+    (some "{\"id\":\"sub_1\"}") (requestId := "10000000-0000-4000-8000-00000000000e")
   ctx.expect "unknown route" alice .get "/nothing" 404
   let _ := base
 

@@ -145,6 +145,43 @@ private def fullDoc : Row := row
 #guard (validateSchema shape Test.Fixture.schema).isOk
 #guard !(validateSchema [] Test.Fixture.schema).isOk
 #guard !(validateSchema (shape.reverse) Test.Fixture.schema).isOk
+-- The cascade declarations must not be followable for all the steps of a delete cascade (a cycle is rejected; a
+-- run that ends, and a cycle through a `restrict` declaration, are accepted).
+#guard !(validateSchema shape { Test.Fixture.schema with constraints :=
+  { references := [⟨post, "author", post, Nyxis.Db.OnDelete.cascade ⟨⟨"Action", []⟩, "x"⟩⟩] } }).isOk
+#guard !(validateSchema shape { Test.Fixture.schema with constraints :=
+  { references := [⟨post, "author", user, Nyxis.Db.OnDelete.cascade ⟨⟨"Action", []⟩, "x"⟩⟩,
+      ⟨user, "boss", post, Nyxis.Db.OnDelete.cascade ⟨⟨"Action", []⟩, "y"⟩⟩] } }).isOk
+#guard (validateSchema shape { Test.Fixture.schema with constraints :=
+  { references := [⟨post, "author", user, Nyxis.Db.OnDelete.cascade ⟨⟨"Action", []⟩, "x"⟩⟩,
+      ⟨user, "boss", post, Nyxis.Db.OnDelete.restrict⟩] } }).isOk
+-- The membership, reference and effect declarations must name tables only (an empty membership declaration for
+-- another type is accepted).
+#guard declaredOnTables Test.Fixture.schema
+#guard !(validateSchema shape { Test.Fixture.schema with
+  memberships := [(⟨"Ghost", []⟩, [⟨post, "author", ["author"]⟩])] }).isOk
+#guard (validateSchema shape { Test.Fixture.schema with memberships := [(⟨"Ghost", []⟩, [])] }).isOk
+#guard (validateSchema shape { Test.Fixture.schema with
+  memberships := [(user, [⟨post, "author", ["author"]⟩])] }).isOk
+#guard !(validateSchema shape { Test.Fixture.schema with constraints :=
+  { references := [⟨post, "author", ⟨"Ghost", []⟩, Nyxis.Db.OnDelete.restrict⟩] } }).isOk
+#guard !(validateSchema shape { Test.Fixture.schema with actions :=
+  Test.Fixture.schema.actions ++ [⟨⟨⟨"Action", []⟩, "ghost"⟩, ⟨.read, ⟨"Ghost", []⟩⟩⟩] }).isOk
+-- The column types of the shape must be the attribute types of the schema's type environment.
+#guard !(validateSchema [(user, [⟨"admin", false, .scalar .string⟩]), (post, (shape.lookup post).getD [])]
+  Test.Fixture.schema).isOk
+#guard !(validateSchema [(user, [⟨"admin", true, .scalar .bool⟩]), (post, (shape.lookup post).getD [])]
+  Test.Fixture.schema).isOk
+#guard !(validateSchema [(user, [⟨"admin", false, .set .bool⟩]), (post, (shape.lookup post).getD [])]
+  Test.Fixture.schema).isOk
+#guard !(validateSchema (shape.map fun (t, attrs) => (t, attrs.map fun a =>
+  if a.name == "author" then { a with ty := .scalar (.entity post) } else a)) Test.Fixture.schema).isOk
+#guard !(validateSchema shape { Test.Fixture.schema with types := ⟨Cedar.Data.Map.empty, Cedar.Data.Map.empty⟩ }).isOk
+#guard !(validateSchema (docShape.map fun (t, attrs) => (t, attrs.map fun a =>
+  if a.name == "meta" then { a with ty := .record [("title", false, .string), ("pinned", false, .bool),
+    ("editor", false, .entity user), ("since", false, .datetime)] } else a))
+  ((Nyxis.CedarSchema.parse docSource).toOption.getD Test.Fixture.schema)).isOk
+#guard (Nyxis.CedarSchema.parse docSource).isOk
 #guard (validateStore shape Test.Fixture.store).isOk
 #guard !(validateStore shape (Test.Fixture.store.put user "root" Cedar.Data.Map.empty)).isOk
 #guard (validateOperation shape Test.Fixture.store

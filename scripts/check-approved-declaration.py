@@ -94,10 +94,21 @@ def deployment : Nyxis.Internal.ApprovedServer.Deployment where
 example (router : Nyxis.Http.Router) :
     Nyxis.Internal.ApprovedServer.serve deployment 8080 "unused" "unused" router {} = (do
       Nyxis.Internal.JwksFetch.requireCurl
-      Nyxis.Internal.Jobs.start "unused" (sources.app router) shape {} none
+      let receive ← Nyxis.Internal.Receive.Config.load sources.schema.destinations
+      if receive.principalTypes.contains ⟨"Actor", []⟩ then
+        Nyxis.Internal.Log.refuse .userTypeReceiving
+      let guard ← Nyxis.Internal.AppliedGuard.start "unused" sources
+      Nyxis.Internal.Jobs.start (Nyxis.Internal.AppliedGuard.pin guard) "unused" (sources.app router) shape {} none
       Nyxis.Internal.Outbox.start "unused" sources.schema none {}
-      Nyxis.Internal.PostgresHttp.serveVerifiedApp 8080 "unused" (sources.app router)
-        shape ⟨"Actor", []⟩ (Nyxis.Internal.JwksFetch.verify "unused") {}) := rfl
+      Nyxis.Http.serve 8080 (Std.Http.Server.Handler.ofFn
+        (Nyxis.Internal.RequestLog.wrap fun note => Nyxis.Internal.Cors.wrap {} (Nyxis.Internal.AppliedGuard.wrap guard
+          (Nyxis.Internal.PostgresHttp.handleReceiving receive Nyxis.Internal.Generated.fresh
+            (fun service eventId => Nyxis.Internal.PostgresHttp.noting note (sources.app router)
+              (Nyxis.Internal.PostgresRun.handleReceived (Nyxis.Internal.AppliedGuard.pin guard) "unused"
+                (sources.app router) shape {} service eventId))
+            (Nyxis.Internal.PostgresHttp.handleVerified (Nyxis.Internal.AppliedGuard.pin guard) "unused"
+              (sources.app router) shape {} ⟨"Actor", []⟩ (Nyxis.Internal.JwksFetch.verify "unused") note)))))
+        (Nyxis.Internal.Log.emit (.started 8080))) := rfl
 end DeclarationCheck
 """
         check("generic startup uses external sources, shape and Actor type", text=startup)

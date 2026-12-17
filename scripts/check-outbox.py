@@ -21,7 +21,12 @@ Creates a uniquely named local database and starts a mock HTTPS API (throwaway s
                    over-limit body that is discarded), with a small delay so the two loops overlap. The script
                    checks the rows' final states and counters, that the mock saw every row exactly once per attempt
                    (no double delivery across the two processes), that the authentication header and bodies are the
-                   stored ones, and that the processes' counts add up to the mock's record.
+                   stored ones (form-encoded for the destination declared `body: form`, JSON for the other), that
+                   the declared idempotency header carries the row's primary key (the same value on every retry of
+                   a row, a different value for every row), that the processes' counts add up to the mock's
+                   record, and that the loops' standard error holds exactly one log line
+                   `nyxis outbox failed: <class>` per row that became `failed` (rejected by destination for 4xx,
+                   attempts exhausted for the maximum) and nothing else (none for the row resent after 5xx).
 
 Drops only the database it created. Credentials and secrets are never printed.
 """
@@ -47,21 +52,15 @@ ENV = nyxis_local.scrub_docker_env(os.environ.copy())
 NOTIFY_SECRET = 'notify-' + uuid.uuid4().hex
 BINARY = ROOT / '.lake/build/bin/checkOutbox'
 PARALLEL = ['o-par%d' % i for i in range(12)]
-NOTIFY_BODY = {'amount': 1200, 'note': 'first'}
+NOTIFY_BODY = {'amount': 1200, 'note': 'first'}  # as stored in the outbox (jsonb)
+NOTIFY_FORM = {'form': 'amount=1200&note=first'}  # as delivered to the destination declared `body: form`
 LOOP_SECONDS = 14
 BACKOFF_BASE = 1  # seconds; the loop retries after BACKOFF_BASE * 2^attempts
 checks = 0
 
 
 def sql(statement, database='postgres'):
-    result = subprocess.run(
-        ['docker', '--context', 'desktop-linux', 'exec', '-i', 'supabase_db_nyxis',
-         'psql', '-X', '-U', 'postgres', '-d', database, '-At', '-v', 'ON_ERROR_STOP=1'],
-        input=statement.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=ENV, timeout=30)
-    if result.returncode:
-        raise RuntimeError('local test SQL failed (diagnostics withheld)')
-    return result.stdout.decode().strip()
+    return nyxis_local.sql(statement, database, env=ENV)
 
 
 def expect(condition, what):
@@ -70,7 +69,7 @@ def expect(condition, what):
     checks += 1
 
 
-def make_handler(record, lock):
+def make_handler(record, keys, lock):
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = 'HTTP/1.1'
 
@@ -88,6 +87,10 @@ def make_handler(record, lock):
             if length is None:
                 return None
             raw = self.rfile.read(int(length))
+            if self.path.startswith('/notify/'):
+                if self.headers.get('Content-Type') != 'application/x-www-form-urlencoded':
+                    return 'content-type:' + str(self.headers.get('Content-Type'))
+                return {'form': raw.decode('ascii', errors='replace')}
             if self.headers.get('Content-Type') != 'application/json':
                 return 'content-type:' + str(self.headers.get('Content-Type'))
             try:
@@ -110,6 +113,7 @@ def make_handler(record, lock):
             with lock:
                 record.append((self.command, self.path, self.authentication(), body,
                                self.headers.get('Cookie') is None and '?' not in self.path, time.monotonic()))
+                keys.append((self.path, self.headers.get_all('Idempotency-Key') or []))
                 earlier = sum(1 for (_, p, *_) in record if p == self.path)  # including this one
             name = self.path.rsplit('/', 1)[-1]
             if self.command == 'POST' and self.path.startswith('/notify/v1/events/'):
@@ -185,9 +189,10 @@ def main():
     assert json.loads(context.stdout)[0]['Endpoints']['docker']['Host'].startswith('unix:///'), 'local Docker required'
     assert BINARY.exists(), 'run lake build first'
     record = []
+    keys = []
     lock = threading.Lock()
     with nyxis_local.tls_material('nyxis-outbox-') as (cert, key), \
-            nyxis_local.tls_server(make_handler(record, lock), cert, key) as server:
+            nyxis_local.tls_server(make_handler(record, keys, lock), cert, key) as server:
         env = ENV.copy()
         env['NYXIS_DATABASE_URL'] = urlunsplit(endpoint._replace(path='/' + DATABASE))
         env['NYXIS_CHECK_EXTERNAL_PORT'] = str(server.server_port)
@@ -267,9 +272,11 @@ def main():
             loops = [subprocess.Popen([str(BINARY), 'loop'], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
                      for _ in range(2)]
             counts = []
+            logged = []
             for proc in loops:
                 out, err = proc.communicate(timeout=LOOP_SECONDS + 120)
                 out, err = out.decode(errors='replace'), err.decode(errors='replace')
+                logged.extend(err.splitlines())
                 expect(proc.returncode == 0 and out.strip().startswith('check-outbox: loop processed '),
                        'loop process failed')
                 expect(NOTIFY_SECRET not in out and NOTIFY_SECRET not in err, 'secret in the output of loop')
@@ -277,6 +284,13 @@ def main():
             processed = sum(counts)
             elapsed = time.monotonic() - started
             print('check-outbox: two loop processes ran for %.1f s and processed %s rows' % (elapsed, ' + '.join(map(str, counts))))
+            # The log: each row that became `failed` wrote exactly one line with its class (the 4xx rows: rejected by
+            # destination; the always-5xx row and the dead hook: attempts exhausted), and nothing else wrote one — in
+            # particular not the 5xx row that later succeeded (the cause removed) or any sent row. These are all the lines
+            # on the loops' standard error.
+            expect(sorted(logged) == ['nyxis outbox failed: attempts exhausted'] * 2
+                   + ['nyxis outbox failed: rejected by destination'] * 2,
+                   'the log of the loops: %r' % logged)
             # Both instances took part (the parallel rows are delayed so the loops overlap on them).
             expect(all(count >= 1 for count in counts), 'one loop process processed nothing: %s' % counts)
             final = rows()
@@ -308,11 +322,30 @@ def main():
                 if path == '/hooks/o-hook':
                     expect(auth == 'none' and body == {'note': 'first'}, 'hook request: ' + json.dumps(body))
                 else:
-                    expect(auth == 'bearer' and body == NOTIFY_BODY, 'notify request: %s %s %s' % (path, auth, json.dumps(body)))
+                    expect(auth == 'bearer' and body == NOTIFY_FORM, 'notify request: %s %s %s' % (path, auth, json.dumps(body)))
             expected_seen = {'/notify/v1/events/' + o: 1 for o in ['o-ok', 'o-binary', 'o-large', 'o-binary-404'] + PARALLEL}
             expected_seen.update({'/notify/v1/events/o-twice': 2, '/notify/v1/events/o-retry': 3,
                                   '/notify/v1/events/o-404': 1, '/notify/v1/events/o-max': 3, '/hooks/o-hook': 1})
             expect(seen == expected_seen, 'deliveries per path: ' + json.dumps(seen))
+            # The idempotency header: none for the destination that declares none; for the other, exactly one per
+            # delivery, equal to the primary key of the row being delivered — so the three attempts of a retried row
+            # carry one value, and the two rows of one request (and all other rows) carry different values.
+            ids = {target: sorted(r['id'] for r in group) for target, group in grouped.items()}
+            delivered = {}
+            for path, header in keys:
+                if path.startswith('/hooks/'):
+                    expect(header == [], 'idempotency header on a destination that declares none')
+                else:
+                    expect(len(header) == 1, 'idempotency header count for %s: %d' % (path, len(header)))
+                    delivered.setdefault('Order/' + path.rsplit('/', 1)[-1], []).append(header[0])
+            for target, values in delivered.items():
+                expect(sorted(set(values)) == ids[target], 'idempotency keys of %s are not its row ids' % target)
+            for target in ('Order/o-retry', 'Order/o-max'):
+                expect(len(delivered[target]) == 3 and len(set(delivered[target])) == 1,
+                       'the retries of %s did not carry one idempotency key' % target)
+            expect(len(set(delivered['Order/o-twice'])) == 2, 'two calls of one request shared an idempotency key')
+            every = [v for values in delivered.values() for v in set(values)]
+            expect(len(every) == len(set(every)), 'two rows shared an idempotency key')
             # Exponential backoff: the retries of the 5xx rows came no sooner than base * 2^1 and base * 2^2 seconds
             # after the previous attempt (the loop's interval only adds to the gap).
             for path in ('/notify/v1/events/o-retry', '/notify/v1/events/o-max'):

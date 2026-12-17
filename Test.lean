@@ -1,6 +1,7 @@
 import Test.Fixture
 import Test.Smoke
 import Test.Axioms
+import Test.Statement
 import Test.Schema
 import Test.Policy
 import Test.Cors
@@ -11,6 +12,7 @@ import Test.PostgresShape
 import Test.PostgresSnapshot
 import Test.Materials
 import Test.External
+import Test.Json
 import Test.CallSend
 import Test.MailSend
 import Test.Generated
@@ -24,6 +26,8 @@ Checks run by `lake build`. If one fails, the build fails.
 - `Test.Smoke` — smoke tests of the runtime semantics using the fixture (the theorems are not vacuous).
 - `Test.Axioms` — checks the axioms the main theorem and the connection layer's auxiliary theorems depend on (no
   unproven holes or custom axioms).
+- `Test.Statement` — checks the shape of the main theorem's statement: one structure of nine fields, each stated next
+  to its numbered reading, with no conjunction chain written out.
 - `Test.Schema` — construction from Cedar schemas and checks (documents accepted and documents rejected).
 - `Test.Policy` — construction from Cedar policies (yielding the same abstract syntax as Cedar's parser; rejected
   documents).
@@ -41,6 +45,8 @@ Checks run by `lake build`. If one fails, the build fails.
   external API calls): acceptance and rejection of `upload` / `download` / `@attachment` / `mail` / `@external` / `call`
   (including each variant in `docs/external-calls.md` §3.4), recording issuance only when permitted, with the path,
   recipient, URL and body decided by nyxis, consumption of the result sequence, and agreement with partial fetching.
+- `Test.Json` — the JSON reader and writer nyxis owns: accepted and rejected texts (an object with the same key twice,
+  an unpaired surrogate, nesting deeper than 128), numbers kept as written and read as integers, and the text written.
 - `Test.CallSend` — pure parts of the connection layer for external API calls: lenient decoding of responses, the body
   JSON, and the curl configuration and splitting of its output.
 - `Test.MailSend` — pure parts of composing a mail message: base64 and its folding, the subject's encoded-words, and

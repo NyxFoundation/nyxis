@@ -291,6 +291,20 @@ def stepAgrees (k : Nyxis.Materials.Known) (p : Principal) (action : String) (ke
 -- fetching all rows is a premise of the theorem (`htable`)
 #guard coversStep schema policies (known [bob, doc "pub"]) (.user bob) gen (act "listDocs") "" Map.empty {}
 #guard !stepAgrees (known [bob, doc "pub"]) (.user bob) "listDocs" ""
+-- That case is rejected by the second check, `coversFilters`: the fetch must have recorded the list's filter as fully
+-- fetched (`Known.fetched`). A fetch without that record does not pass; one that recorded it passes
+#guard !coversFilters schema (known [bob, doc "pub"]) (act "listDocs") "" Map.empty {}
+#guard coversFilters schema { known [bob, doc "pub", doc "priv"] with fetched := [(docT, [])] } (act "listDocs") ""
+  Map.empty {}
+-- A record for other filters does not count
+#guard !coversFilters schema
+  { known [bob, doc "pub", doc "priv"] with fetched := [(docT, [⟨"public", .eq, .prim (.bool true)⟩])] }
+  (act "listDocs") "" Map.empty {}
+-- A row operation that looks at no rows through filters needs no record. Fetched rows that are not a canonical map
+-- (here: the same rows in reverse order) never pass
+#guard coversFilters schema (known [alice, doc "pub"]) (act "readDoc") "pub" Map.empty {}
+#guard !coversFilters schema ⟨Map.mk (known [alice, doc "pub"]).rows.toList.reverse, [], []⟩ (act "readDoc") "pub"
+  Map.empty {}
 
 /-! ### List filters, sorting, pages, and counts
 
@@ -731,6 +745,23 @@ def intAgrees (k : Nyxis.Materials.Known) (p : Principal) (action : String) (key
 #guard coversStep intSchema intPolicies (intKnown [org "zen"] [doc "new", ghost]) (.user ghost) gen (act "createDoc") "new"
   (intDoc "zen" "g" "ghost") {}
 #guard intAgrees (intKnown [org "zen"] [doc "new", ghost]) (.user ghost) "createDoc" "new" (intDoc "zen" "g" "ghost")
+-- The filters constraint decisions look at must be recorded as fully fetched (`coversFilters`): for a cascading delete,
+-- the rows referring to each removed row; for an insert, the rows with the same values as each uniqueness group.
+-- Dropping any one of them from the record fails the check
+def zenKnown : Nyxis.Materials.Known := intKnown [alice, org "zen", doc "z1", note "zn"]
+def zenFilters : List (Table × List Filter) := rowFilters intSchema zenKnown.rows (act "deleteOrg") "zen" Map.empty {}
+#guard zenFilters.length ≥ 2
+#guard !coversFilters intSchema zenKnown (act "deleteOrg") "zen" Map.empty {}
+#guard coversFilters intSchema { zenKnown with fetched := zenFilters } (act "deleteOrg") "zen" Map.empty {}
+#guard zenFilters.all fun tf =>
+  !coversFilters intSchema { zenKnown with fetched := zenFilters.filter (· != tf) } (act "deleteOrg") "zen" Map.empty {}
+def newDocKnown : Nyxis.Materials.Known := intKnown [alice, org "acme", doc "a1", doc "a2"] [doc "new"]
+def newDocFilters : List (Table × List Filter) :=
+  rowFilters intSchema newDocKnown.rows (act "createDoc") "new" (intDoc "acme" "t2" "alice") {}
+#guard !newDocFilters.isEmpty
+#guard !coversFilters intSchema newDocKnown (act "createDoc") "new" (intDoc "acme" "t2" "alice") {}
+#guard coversFilters intSchema { newDocKnown with fetched := newDocFilters } (act "createDoc") "new"
+  (intDoc "acme" "t2" "alice") {}
 
 /-! ## Membership rows
 

@@ -52,6 +52,10 @@ deriving instance ToExpr for Nyxis.Db.CallMethod
 deriving instance ToExpr for Nyxis.Db.CallTarget
 deriving instance ToExpr for Nyxis.Db.CallMode
 deriving instance ToExpr for Nyxis.Db.DestinationAuth
+deriving instance ToExpr for Nyxis.Db.CallBody
+deriving instance ToExpr for Nyxis.Db.SignatureScheme
+deriving instance ToExpr for Nyxis.Db.EventIdAt
+deriving instance ToExpr for Nyxis.Db.Receive
 deriving instance ToExpr for Nyxis.Db.Destination
 deriving instance ToExpr for Nyxis.Db.EffectKind
 deriving instance ToExpr for Nyxis.Db.Effect

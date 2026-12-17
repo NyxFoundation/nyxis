@@ -170,10 +170,20 @@ def statusResponse : Cedar.Validation.CedarType := .record (Map.make [("status",
 
 -- Destinations: a trailing `/` on the base URL is normalized, and the authentication scheme holds only the environment
 -- variable name
-#guard schema.destinations == [("Pay", ⟨some "https://api.example", .bearer "NYXIS_EXT_PAY"⟩), ("Hook", ⟨none, .none⟩)]
-#guard schema.destinationOf "Pay" == some ⟨some "https://api.example", .bearer "NYXIS_EXT_PAY"⟩
+#guard schema.destinations ==
+  [("Pay", { base := some "https://api.example", auth := .bearer "NYXIS_EXT_PAY" }), ("Hook", { base := none, auth := .none })]
+#guard schema.destinationOf "Pay" == some { base := some "https://api.example", auth := .bearer "NYXIS_EXT_PAY" }
 #guard (CedarSchema.parse (schemaText.replace "base: https://api.example/" "base: https://api.example///")).toOption.bind (·.destinationOf "Pay") ==
-  some ⟨some "https://api.example", .bearer "NYXIS_EXT_PAY"⟩
+  some { base := some "https://api.example", auth := .bearer "NYXIS_EXT_PAY" }
+-- The body format is JSON and there is no idempotency header unless declared; `body: form` and
+-- `idempotency: <header-name>` are read from the same annotation (in any order)
+#guard (schema.destinationOf "Pay").map (fun d => (d.body, d.idempotency)) == some (.json, none)
+#guard (CedarSchema.parse (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; body: form; idempotency: Idempotency-Key")).toOption.bind (·.destinationOf "Pay") ==
+  some { base := some "https://api.example", auth := .bearer "NYXIS_EXT_PAY", body := .form, idempotency := some "Idempotency-Key" }
+#guard (CedarSchema.parse (schemaText.replace "base: https://api.example/; auth: bearer NYXIS_EXT_PAY" "idempotency: X-Request-Id; body: json; auth: header X-API-Key NYXIS_EXT_PAY; base: https://api.example")).toOption.bind (·.destinationOf "Pay") ==
+  some { base := some "https://api.example", auth := .header "X-API-Key" "NYXIS_EXT_PAY", body := .json, idempotency := some "X-Request-Id" }
+#guard (CedarSchema.parse (schemaText.replace "@external(\"auth: none\")" "@external(\"auth: none; body: form\")")).toOption.bind (·.destinationOf "Hook") ==
+  some { base := none, auth := .none, body := .form }
 #guard schema.destinationOf "Doc" == none
 -- Destinations are not tables
 #guard !(schema.tables.any fun t => t.1 == ⟨"Pay", []⟩ || t.1 == ⟨"Hook", []⟩)
@@ -195,6 +205,97 @@ def statusResponse : Cedar.Validation.CedarType := .record (Map.make [("status",
 #guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer lower") "environment variable name"
 #guard rejectedWith (schemaText.replace "base: https://api.example/; auth: bearer NYXIS_EXT_PAY" "base: https://api.example/") "auth"
 #guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; token: x") "unknown key"
+-- An unknown body format; `body` twice
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; body: xml") "unknown body format"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; body: Form") "unknown body format"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; body:") "unknown body format"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; body: json; body: form") "body appears twice"
+-- A malformed idempotency header name (empty, characters outside alphanumerics and `-`, not starting with a letter,
+-- over 64 characters), a header nyxis sets itself, the header named by `auth`, `idempotency` twice
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency:") "idempotency header name"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency: Idempotency Key") "idempotency header name"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency: Idempotency_Key") "idempotency header name"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency: X-Key: v") "idempotency header name"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency: 1-Key") "idempotency header name"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" ("auth: bearer NYXIS_EXT_PAY; idempotency: " ++ "".pushn 'k' 65)) "idempotency header name"
+#guard isOk (CedarSchema.parse (schemaText.replace "auth: bearer NYXIS_EXT_PAY" ("auth: bearer NYXIS_EXT_PAY; idempotency: " ++ "".pushn 'k' 64)))
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency: authorization") "nyxis sets itself"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency: Content-Type") "nyxis sets itself"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency: Cookie") "nyxis sets itself"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: header X-API-Key NYXIS_EXT_PAY; idempotency: x-api-key") "header named by auth"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "idempotency: X-Api-Key; auth: header X-API-Key NYXIS_EXT_PAY") "header named by auth"
+#guard rejectedWith (schemaText.replace "auth: bearer NYXIS_EXT_PAY" "auth: bearer NYXIS_EXT_PAY; idempotency: A-Key; idempotency: B-Key") "idempotency appears twice"
+
+/-! ### Receiving notifications (`receive:` / `signature:` / `event:` in `@external`) -/
+
+/-- The test source plus a service `Billing` that declares receiving, and an action whose principal is that service. -/
+def receiveText : String :=
+  schemaText.replace "@external(\"auth: none\")\nentity Hook;"
+    ("@external(\"auth: none\")\nentity Hook;\n" ++
+     "@external(\"auth: none; receive: /hooks/billing; signature: stripe-v1 NYXIS_RECV_BILLING; event: body id\")\n" ++
+     "entity Billing;\n" ++
+     "@effect(\"update Notice(subject)\")\n" ++
+     "action \"markNotice\" appliesTo { principal: [Billing], resource: [Notice], context: { \"values\": { \"subject\"?: String } } };")
+
+def receivePolicies : String :=
+  policiesText ++ "permit (principal is Billing, action == Action::\"markNotice\", resource is Notice);\n"
+
+#guard isOk (CedarSchema.parse receiveText)
+#guard (CedarSchema.parse receiveText).toOption.bind (·.destinationOf "Billing") ==
+  some { base := none, auth := .none,
+         receive := some { path := "/hooks/billing", scheme := .stripeV1, secret := "NYXIS_RECV_BILLING", event := .body "id" } }
+-- No receive unless declared
+#guard (schema.destinationOf "Pay").bind (·.receive) == none
+-- The keys can come in any order, and the ID can be read from a header
+#guard (CedarSchema.parse (receiveText.replace "receive: /hooks/billing; signature: stripe-v1 NYXIS_RECV_BILLING; event: body id"
+    "event: header Stripe-Event-Id; signature: stripe-v1 NYXIS_RECV_BILLING; receive: /hooks/v1/billing.events")).toOption.bind
+    (fun s => (s.destinationOf "Billing").bind (·.receive)) ==
+  some { path := "/hooks/v1/billing.events", scheme := .stripeV1, secret := "NYXIS_RECV_BILLING", event := .header "Stripe-Event-Id" }
+-- A receiving service is an entity type without attributes in the type environment (so policies can name it as the
+-- principal); it is still not a table, and a destination without receive stays out of the type environment
+#guard (CedarSchema.parse receiveText).toOption.any fun s =>
+  (s.types.ets.find? ⟨"Billing", []⟩).isSome && (s.types.ets.find? ⟨"Pay", []⟩).isNone &&
+    !(s.tables.any (·.1 == ⟨"Billing", []⟩)) && isOk s.types.validateWellFormed
+#guard (CedarSchema.parse receiveText).toOption.any fun s =>
+  match CedarPolicy.parse receivePolicies with
+  | .ok ps => isOk (Cedar.Validation.validate ps s.types)
+  | .error _ => false
+-- An unknown signature scheme, a secret that is not an environment variable name, a missing secret
+#guard rejectedWith (receiveText.replace "stripe-v1 NYXIS_RECV_BILLING" "hmac-sha1 NYXIS_RECV_BILLING") "unknown signature scheme"
+#guard rejectedWith (receiveText.replace "stripe-v1 NYXIS_RECV_BILLING" "github-v1 NYXIS_RECV_BILLING") "unknown signature scheme"
+#guard rejectedWith (receiveText.replace "stripe-v1 NYXIS_RECV_BILLING" "stripe-v1 nyxis_recv_billing") "environment variable name"
+#guard rejectedWith (receiveText.replace "stripe-v1 NYXIS_RECV_BILLING" "stripe-v1 1SECRET") "environment variable name"
+#guard rejectedWith (receiveText.replace "stripe-v1 NYXIS_RECV_BILLING" "stripe-v1") "signature"
+#guard rejectedWith (receiveText.replace "stripe-v1 NYXIS_RECV_BILLING" "stripe-v1 whsec_abc123") "environment variable name"
+-- A receive path that overlaps another service's, the health path, or is not a fixed path
+#guard rejectedWith (receiveText.replace "@external(\"auth: none\")\nentity Hook;"
+    "@external(\"auth: none; receive: /hooks/billing; signature: stripe-v1 NYXIS_RECV_OTHER; event: body id\")\nentity Hook;") "overlaps"
+#guard rejectedWith (receiveText.replace "@external(\"auth: none\")\nentity Hook;"
+    "@external(\"auth: none; receive: /hooks/other; signature: stripe-v1 NYXIS_RECV_BILLING; event: body id\")\nentity Hook;") "also the secret"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: /health") "receive path"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: /health/ready") "receive path"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: hooks/billing") "receive path"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: /hooks/{id}") "receive path"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: /hooks/billing?x=1") "receive path"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: /hooks//billing") "receive path"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: /hooks/../billing") "receive path"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: /") "receive path"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing" "receive: /hooks/billing; receive: /hooks/b") "receive appears twice"
+-- Receiving without the place the notification ID is read, without a signature, or the keys without receive
+#guard rejectedWith (receiveText.replace "; event: body id" "") "receive requires event"
+#guard rejectedWith (receiveText.replace "; signature: stripe-v1 NYXIS_RECV_BILLING" "") "receive requires signature"
+#guard rejectedWith (receiveText.replace "receive: /hooks/billing; " "") "require receive"
+#guard rejectedWith (receiveText.replace "event: body id" "event: query id") "event"
+#guard rejectedWith (receiveText.replace "event: body id" "event: body") "event"
+#guard rejectedWith (receiveText.replace "event: body id" "event: body a b") "event"
+#guard rejectedWith (receiveText.replace "event: body id" "event: body a/b") "event body key"
+#guard rejectedWith (receiveText.replace "event: body id" "event: header Event_Id") "event header name"
+#guard rejectedWith (receiveText.replace "event: body id" "event: header 1-Id") "event header name"
+-- A destination without receive as a principal; a receiving service as a resource, an attribute type or a parent
+#guard rejectedWith (receiveText.replace "principal: [Billing]" "principal: [Pay]") "declares no receive"
+#guard rejectedWith (receiveText.replace "principal: [Billing], resource: [Notice]" "principal: [Billing], resource: [Notice, Billing]") "cannot be a resource"
+#guard rejectedWith (receiveText.replace "\"n\": Long };" "\"n\": Long, \"by\": Billing };") "attribute or tags"
+#guard rejectedWith (receiveText.replace "entity Notice = {" "entity Notice in [Billing] = {") "cannot be a parent"
 -- Placeholders other than `{key}`, paths containing `?` / `#`
 #guard rejectedWith (schemaText.replace "/v1/charges/{key} Notice(subject, n)" "/v1/charges/{id} Notice(subject, n)") "only placeholder"
 #guard rejectedWith (schemaText.replace "/v1/charges/{key} Notice(subject, n)" "/v1/charges?x=1 Notice(subject, n)") "only placeholder"
@@ -511,9 +612,9 @@ def chargeMode : CallMode := .sync (some 5) chargeResponse
 #guard ((runCall (.user alice) "chargeNotice" "n1" jpy (.called (strV "a"))).external.all fun e =>
   match e.payload with
   | .call dest _ url body _ =>
-    dest == "Pay" && schema.destinationOf dest == some ⟨some "https://api.example", .bearer "NYXIS_EXT_PAY"⟩ &&
+    dest == "Pay" && schema.destinationOf dest == some { base := some "https://api.example", auth := .bearer "NYXIS_EXT_PAY" } &&
       (store.find? noticeT "n1").any (fun r =>
-        callUrl ⟨some "https://api.example", .bearer "NYXIS_EXT_PAY"⟩ (.path "/v1/charges/{key}") "n1" r == some url &&
+        callUrl { base := some "https://api.example", auth := .bearer "NYXIS_EXT_PAY" } (.path "/v1/charges/{key}") "n1" r == some url &&
         callBodyOf .post r ["subject", "n"] jpy == some body)
   | _ => false)
 

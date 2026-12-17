@@ -49,9 +49,9 @@ def outsider : Principal := .user (user "outsider")
 def guest : Principal := .user (user "guest")
 def anon : Principal := .anonymous
 
-def orgRow (o name : String) (owners : List String) : Row :=
+def orgRow (o name : String) (owners : List String) (plan : String := "free") : Row :=
   row [ ("name", strV name), ("owners", setV (owners.map (uidV ∘ user)))
-      , ("editors", uidV (team o "editor")), ("viewers", uidV (team o "viewer")) ]
+      , ("editors", uidV (team o "editor")), ("viewers", uidV (team o "viewer")), ("plan", strV plan) ]
 
 def teamRow (o role : String) : Row := row [("org", uidV (org o)), ("role", strV role)]
 
@@ -63,15 +63,15 @@ def docRow (o : String) (title : String) (shared : List String) (creator : Strin
       , ("shared", setV (shared.map (uidV ∘ user))), ("createdBy", uidV (user creator))
       , ("createdAt", dateV t0), ("updatedAt", dateV t0), ("attachment", strV attachment), ("summary", strV "") ]
 
-/-- acme: owner is the owner, editor and multi are in the editor team, viewer is in the viewer team (membership rows
-    m-editor-acme / m-multi-acme / m-viewer-acme). zen: outsider is the owner, multi is in the viewer team
-    (m-multi-zen). solo: outsider only. Every org has editor and viewer teams. a1 is a document editor created in acme,
+/-- acme (on the plan `pro`): owner is the owner, editor and multi are in the editor team, viewer is in the viewer team
+    (membership rows m-editor-acme / m-multi-acme / m-viewer-acme). zen (on `free`): outsider is the owner, multi is in
+    the viewer team (m-multi-zen). solo (on `free`): outsider only. Every org has editor and viewer teams. a1 is a document editor created in acme,
     z1 is a zen document, s1 is a solo document individually shared with guest. -/
 def store : Store := Map.make
   [ (user "owner", row [("name", strV "Owner")]), (user "editor", row [("name", strV "Editor")])
   , (user "viewer", row [("name", strV "Viewer")]), (user "multi", row [("name", strV "Multi")])
   , (user "outsider", row [("name", strV "Outsider")]), (user "guest", row [("name", strV "Guest")])
-  , (org "acme", orgRow "acme" "Acme" ["owner"])
+  , (org "acme", orgRow "acme" "Acme" ["owner"] "pro")
   , (org "zen", orgRow "zen" "Zen" ["outsider"])
   , (org "solo", orgRow "solo" "Solo" ["outsider"])
   , (team "acme" "editor", teamRow "acme" "editor"), (team "acme" "viewer", teamRow "acme" "viewer")
@@ -523,6 +523,88 @@ def pendingShared : Store := (handleRequest app pending (req editor .put "/docs/
 #guard ((handleRequest app pending (req editor .delete "/docs/a1")).store.find? notifT "generated-id-1").isNone
 #guard ((handleRequest app pending (req editor .delete "/docs/a1")).store.find? subT "sub-viewer").isNone
 
+/-! ## Plans (applying is a `sync` call to the billing service; only the service's notification changes the plan)
+
+In the real startup the principal `Billing` arises only on the receive path `/hooks/billing`, for a request whose
+signature nyxis verified (and whose notification ID it has not recorded yet); the pure model takes the principal as
+given, like every principal here. `req … (externals := [.called value])` stands in for the billing service's response
+decoded into the declared type `{ id: String, url?: String }`. acme is on `pro`, zen and solo on `free`. -/
+
+def billing : Principal := .user ⟨⟨"Billing", []⟩, "Billing"⟩
+def checkoutV (id : String) : Value := .record (Map.make [("id", strV id)])
+def checkoutReq (p : Principal) (o : String) (exts : Externals := [.called (checkoutV "co_1")]) : AuthenticatedRequest :=
+  req p .post ("/orgs/" ++ o ++ "/checkout") "" "" exts
+def notice (type o : String) : String :=
+  "{\"id\":\"evt_1\",\"type\":\"" ++ type ++ "\",\"org\":\"" ++ o ++ "\"}"
+def notify (p : Principal) (type o : String) : AuthenticatedRequest := req p .post "/hooks/billing" (notice type o)
+def planOf (s : Store) (o : String) : Option (Option Value) := (s.find? orgT o).map (·.find? "plan")
+def planOutcome (p : Principal) (plan : String) : Outcome :=
+  (step _root_.TeamDocs.schema _root_.TeamDocs.policies p gen store (⟨⟨"Action", []⟩, "setPlan"⟩) "zen"
+    (row [("plan", strV plan)]) {}).outcome
+
+-- Summaries depend on the org's plan: the owner of zen (on `free`) is denied with no record, although the same
+-- principal may read and edit the document
+#guard status store (summaryReq outsider "z1") == 403 && externalCount store (summaryReq outsider "z1") == 0
+#guard status store (req outsider .patch "/docs/z1" "{\"title\":\"t\"}") == 204
+-- Applying for `pro` is owner only, and only while the org is on `free` (acme is already on `pro`). The response's ID
+-- is answered (with the URL if the service gave one); nothing changes in the DB
+#guard [owner, outsider, multi, anon, billing].map (fun p => status store (checkoutReq p "zen")) == [403, 200, 403, 403, 403]
+#guard [owner, editor, anon].map (fun p => status store (checkoutReq p "acme")) == [403, 403, 403]
+#guard body store (checkoutReq outsider "zen") == "{\"checkout\":\"co_1\"}"
+#guard body store (checkoutReq outsider "zen" [.called (.record (Map.make [("id", strV "co_2"), ("url", strV "https://pay.example/co_2")]))])
+  == "{\"checkout\":\"co_2\",\"url\":\"https://pay.example/co_2\"}"
+#guard (handleRequest app store (checkoutReq outsider "zen")).store == store
+#guard issuedCount store (checkoutReq outsider "zen") == 0
+-- Destination, method, URL and body columns come from the approved declaration and the org row (sync)
+#guard callsOf store (checkoutReq outsider "zen")
+  == [("Billing", "POST", "https://localhost:18118/billing/v1/checkouts/zen", ["name"], false)]
+#guard externalCount store (checkoutReq owner "zen") == 0 && externalCount store (checkoutReq owner "acme") == 0
+-- A non-2xx response maps to 424 with the status code
+#guard status store (checkoutReq outsider "zen" [.calledError 402 "x"]) == 424
+#guard body store (checkoutReq outsider "zen" [.calledError 402 "x"]) == "{\"error\":\"billing\",\"status\":402}"
+-- No user can write the plan, an owner included: an ordinary request that proposes it is 403 and issues nothing
+#guard [owner, outsider, multi, viewer, anon].map (fun p => status store (req p .put "/orgs/zen/plan" "{\"plan\":\"pro\"}"))
+  == [403, 403, 403, 403, 403]
+#guard issuedCount store (req outsider .put "/orgs/zen/plan" "{\"plan\":\"pro\"}") == 0
+#guard status store (req outsider .put "/orgs/zen/plan" "{}") == 400
+-- The plan cannot be chosen at creation either: the handler writes `free` whatever the body says, and the policy
+-- rejects any other value even for calls that bypass the handler
+#guard planOf (handleRequest app store (req guest .post "/orgs" "{\"name\":\"New\",\"plan\":\"pro\"}")).store "generated-id"
+  == some (some (strV "free"))
+-- The billing service's notification: `plan.activated` sets `pro`, `plan.canceled` sets `free` (1 update each, judged
+-- as `Billing`). Only that principal is permitted: the same handler run for a user or anonymous is 403
+#guard [billing, outsider, owner, anon].map (fun p => status store (notify p "plan.activated" "zen")) == [200, 403, 403, 403]
+#guard planOf (handleRequest app store (notify billing "plan.activated" "zen")).store "zen" == some (some (strV "pro"))
+#guard (handleRequest app store (notify billing "plan.activated" "zen")).issued.map (fun i => (i.action.eid, i.principal == billing))
+  == [("setPlan", true)]
+#guard planOf (handleRequest app store (notify billing "plan.canceled" "acme")).store "acme" == some (some (strV "free"))
+#guard planOf (handleRequest app store (notify billing "plan.activated" "zen")).store "acme" == some (some (strV "pro"))
+#guard issuedCount store (notify outsider "plan.activated" "zen") == 0
+-- A type this app does not act on is answered 200 without a call; a missing org is 404; an unreadable body is 400
+#guard status store (notify billing "plan.renamed" "zen") == 200 && issuedCount store (notify billing "plan.renamed" "zen") == 0
+#guard status store (notify billing "plan.activated" "nope") == 404
+#guard status store (req billing .post "/hooks/billing" "{}") == 400
+-- The policy reads the plan as it is at each request: the summary is denied before the notification, permitted after
+-- it (and applying again is then denied), and denied again after the cancellation
+#guard (run store [summaryReq outsider "z1", notify billing "plan.activated" "zen", summaryReq outsider "z1",
+  checkoutReq outsider "zen", notify billing "plan.canceled" "zen", summaryReq outsider "z1"]).1.map (·.status.toCode)
+  == [403, 200, 200, 403, 200, 403]
+-- The role conditions still apply on `pro`: the viewer of zen is denied after the activation too
+#guard (run store [notify billing "plan.activated" "zen", summaryReq multi "z1"]).1.map (·.status.toCode) == [200, 403]
+-- Even for calls that bypass the handler, the policy permits setPlan to `Billing` only, and only the values `free` and
+-- `pro`
+#guard isOk (planOutcome billing "pro") && isOk (planOutcome billing "free")
+#guard isDenied (planOutcome billing "enterprise")
+#guard isDenied (planOutcome outsider "pro") && isDenied (planOutcome owner "pro") && isDenied (planOutcome anon "pro")
+#guard isDenied (planOutcome notifier "pro")
+-- The billing service is permitted nothing else: it cannot read documents or orgs, change owners or apply
+#guard [status store (req billing .get "/docs/a1"), status store (req billing .get "/orgs/zen"),
+  status store (req billing .put "/orgs/acme/owners" "{\"owners\":[\"owner\"]}"), status store (req billing .post "/docs" newDoc)]
+  == [403, 403, 403, 403]
+-- Records of the request sequence: the update is paired with the notification's request and principal
+#guard ((trace app store [notify billing "plan.activated" "zen", summaryReq outsider "z1"]).issued.map
+  fun ri => (ri.1.principal == ri.2.principal, ri.2.action.eid)) == [(true, "setPlan"), (true, "recordSummary")]
+
 /-! ## Orgs and memberships (membership rows) -/
 
 def issuedActions (s : Store) (r : AuthenticatedRequest) : List String :=
@@ -556,6 +638,7 @@ def orgOutcome (p : Principal) (key : String) (values : Row) : Outcome :=
 def teamOutcome (p : Principal) (key : String) (values : Row) : Outcome :=
   (step _root_.TeamDocs.schema _root_.TeamDocs.policies p gen store (⟨⟨"Action", []⟩, "createTeam"⟩) key values {}).outcome
 #guard (match orgOutcome guest "new" (orgRow "new" "New" ["guest"]) with | .ok none => true | _ => false)
+#guard (match orgOutcome guest "new" (orgRow "new" "New" ["guest"] "pro") with | .denied => true | _ => false)
 #guard (match orgOutcome guest "new" ((orgRow "new" "New" ["guest"]).patch (row [("editors", uidV (team "acme" "editor"))])) with
   | .denied => true | _ => false)
 #guard (match orgOutcome guest "new" ((orgRow "new" "New" ["guest"]).patch (row [("viewers", uidV (team "new" "editor"))])) with

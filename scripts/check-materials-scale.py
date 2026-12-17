@@ -10,11 +10,16 @@ non-list requests additionally stay under an absolute ceiling, and list requests
 once the Post table, their own target, is large. Median response times in the loaded states
 must stay within twice the empty-state medians.
 
+Between "users" and "posts", the list requests are also timed with a few thousand Post rows
+(LIST_SIZES) to show how a list scales with its own target table. These times are printed only;
+they are not part of the pass/fail conditions.
+
 Approved fixture ES256 JWTs (not Supabase Auth), a test-only TLS JWKS relay, and only this run's
 newly created DB, which is removed. Run after lake build via python3 scripts/local-supabase.py --exec python3
 <this script>. Credentials and child diagnostics are never printed.
 """
 from contextlib import ExitStack
+import http.client
 import importlib.util
 import json
 from pathlib import Path
@@ -40,6 +45,9 @@ REPEATS = 12
 SLACK = 2        # rows per large table: index lookups may examine an entry the tiny table's scan did not
 BOUND = 16       # rows: absolute ceiling per non-list request in the loaded states (SCALE = 100000)
 TABLES = ('User', 'Post')
+LIST_SIZES = (1000, 2000, 4000)   # Post rows for the list timings (reported only)
+LIST_REPEATS = 3
+LIST_TIMEOUT = 300   # seconds per list request in the list timings
 LARGE = {'empty': (), 'users': ('User',), 'posts': ('User', 'Post')}   # tables holding SCALE rows per phase
 
 
@@ -63,10 +71,11 @@ def stats():
     """Per-table (seq_tup_read, idx_tup_read) of the test DB. A fresh session each time, so the
     cumulative statistics are current; reading the views touches no user table."""
     # nyxis's reserved outbox exists in every provisioned database; the sample declares no async call, so it
-    # is never read or written here and stays outside the per-table comparison.
+    # is never read or written here and stays outside the per-table comparison. The reserved applied history is read
+    # by the server before each request (one version), whatever the size of the tables, and stays outside too.
     rows = db.sql('SELECT t.relname, t.seq_tup_read, coalesce(sum(i.idx_tup_read), 0) '
                   'FROM pg_stat_user_tables t LEFT JOIN pg_stat_user_indexes i ON i.relid = t.relid '
-                  "WHERE t.schemaname = 'public' AND t.relname <> '_nyxis_outbox' "
+                  "WHERE t.schemaname = 'public' AND t.relname NOT IN ('_nyxis_outbox', '_nyxis_applied') "
                   'GROUP BY t.relname, t.seq_tup_read ORDER BY t.relname;',
                   db.DATABASE).splitlines()
     out = {name: tuple(map(int, rest)) for name, *rest in (row.split('|') for row in rows)}
@@ -91,6 +100,20 @@ def fixture_rows():
                   WHERE "_nyxis_id" IN ('alice', 'bob', 'root')),
         'posts', (SELECT jsonb_agg(to_jsonb(p) ORDER BY "_nyxis_id") FROM public."Post" p
                   WHERE "_nyxis_id" IN ('pub1', 'draft1')));''')
+
+
+def timed_list(headers):
+    """One GET /posts with a longer timeout than db.request: (status, number of rows, milliseconds)."""
+    conn = http.client.HTTPConnection('127.0.0.1', db.PORT, timeout=LIST_TIMEOUT)
+    try:
+        started = time.perf_counter()
+        conn.request('GET', '/posts', None, headers)
+        res = conn.getresponse()
+        content = res.read().decode()
+        elapsed = (time.perf_counter() - started) * 1000
+    finally:
+        conn.close()
+    return res.status, (len(json.loads(content)) if res.status == 200 else -1), elapsed
 
 
 def counts():
@@ -184,6 +207,37 @@ def main():
                         entry['tables'].setdefault(table, []).append(d)   # (seq_tup_read, idx_tup_read)
             assert fixture_rows() == initial, 'the request sequence did not restore the fixture rows'
 
+        list_times = {}   # Post rows -> name -> median ms
+
+        def measure_lists():
+            """List timings with LIST_SIZES Post rows (half published, authored by scale users); removed after."""
+            have = 0
+            for size in LIST_SIZES:
+                load('Post', f'''INSERT INTO public."Post" ("_nyxis_id", author, title, body, published)
+                    SELECT 'list-post-' || g,
+                           ('["entity",[],"User","scale-user-' || g || '"]')::jsonb,
+                           '["string","list title"]'::jsonb, '["string","list body"]'::jsonb,
+                           (CASE WHEN g % 2 = 0 THEN '["bool",true]' ELSE '["bool",false]' END)::jsonb
+                    FROM generate_series({have + 1}, {size}) g;''')
+                have = size
+                assert counts() == (3 + SCALE, 2 + size), 'list timing rows missing'
+                # anonymous: published rows; author of the fixture draft: those and the draft; admin: all rows
+                expected = {None: 1 + size // 2, 'alice': 2 + size // 2, 'root': 2 + size}
+                record = list_times[size] = {}
+                for name, group, subject, *_ in catalog:
+                    if group != 'list':
+                        continue
+                    samples = []
+                    for _ in range(LIST_REPEATS):
+                        status, rows, elapsed = timed_list(headers(subject))
+                        assert status == 200 and rows == expected[subject], 'list rows differ at list timing'
+                        db.checks += 1
+                        samples.append(elapsed)
+                    record[name] = statistics.median(samples)
+            bulk("DELETE FROM public.\"Post\" WHERE \"_nyxis_id\" LIKE 'list-post-%';")
+            bulk('ANALYZE public."Post";')
+            assert counts() == (3 + SCALE, 2), 'list timing rows left behind'
+
         def load(table, statement):
             bulk(statement)
             bulk(f'ANALYZE public."{table}";')
@@ -196,6 +250,9 @@ def main():
                 SELECT 'scale-user-' || g, '["bool",false]'::jsonb FROM generate_series(1, {SCALE}) g;''')
             assert counts() == (3 + SCALE, 2), 'User scale rows missing'
             measure('users', ('point', 'list'))
+            initial = fixture_rows()
+            measure_lists()
+            assert fixture_rows() == initial, 'the list timings changed the fixture rows'
             load('Post', f'''INSERT INTO public."Post" ("_nyxis_id", author, title, body, published)
                 SELECT 'scale-post-' || g,
                        ('["entity",[],"User","scale-user-' || (g % {SCALE} + 1) || '"]')::jsonb,
@@ -244,12 +301,15 @@ def main():
                 failures.append(f'{name} {phase}: median {median:.1f} ms > 2 x empty '
                                 f'{statistics.median(empty["ms"]):.1f} ms')
         print(line)
+    print(f'list timings (median ms over {LIST_REPEATS}; reported only, not a pass/fail condition)')
+    for size, record in list_times.items():
+        print(f'  Post rows {size:>5}: ' + '  '.join(f'{name} {ms:8.1f} ms' for name, ms in record.items()))
     if failures:
         print('\n'.join(failures))
         raise SystemExit('check-materials-scale failed: reads or latency depend on non-target rows')
     print(f'check-materials-scale: {db.checks} HTTP checks over 3 states (fixture; +{SCALE} User; '
           f'+{SCALE} Post), {REPEATS} repetitions, {len(catalog) - 3} point and 3 list request kinds '
-          '(lists not sent once Post, their target table, is large); '
+          f'(lists not sent once Post, their target table, is large; timed only at {LIST_SIZES} Post rows); '
           'rows read from the 100k-row tables within empty-state slack, point requests under the '
           'absolute ceiling, medians within 2x; test DB removed')
 

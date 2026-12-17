@@ -26,14 +26,7 @@ checks = 0
 
 
 def sql(statement, database='postgres'):
-    result = subprocess.run(
-        ['docker', '--context', 'desktop-linux', 'exec', '-i', 'supabase_db_nyxis',
-         'psql', '-X', '-U', 'postgres', '-d', database, '-At', '-v', 'ON_ERROR_STOP=1'],
-        input=statement.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=ENV, timeout=30)
-    if result.returncode:
-        raise RuntimeError('local test SQL failed (diagnostics withheld)')
-    return result.stdout.decode().strip()
+    return nyxis_local.sql(statement, database, env=ENV)
 
 
 def run_binary(name, env):
@@ -41,6 +34,17 @@ def run_binary(name, env):
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
     if result.returncode:
         raise RuntimeError('sample provisioning failed (diagnostics withheld)')
+
+
+def adopt_sample(env):
+    """Records the sample's approved sources as version 1 of the applied history (`nyxisMigrate adopt`): the sample's
+    own `initSampleDatabase` lays out only the tables, and a server refuses a database without applied history."""
+    backend = ROOT / 'examples/bulletin-board/backend'
+    result = subprocess.run([str(ROOT / '.lake/build/bin/nyxisMigrate'), 'adopt', str(backend / 'schema.cedarschema'),
+                             str(backend / 'policies.cedar')], env=env,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+    if result.returncode or not result.stdout.decode().strip().endswith('adopt: adopted as version 1'):
+        raise RuntimeError('sample adoption failed (diagnostics withheld)')
 
 
 def request(method, path, data=None, headers=None):
@@ -90,6 +94,7 @@ def main(server_command=None, verify=None, *, issuer='https://localhost:1/auth/v
         sql('CREATE DATABASE "' + DATABASE + '";')
         created = True
         run_binary('initSampleDatabase', env)
+        adopt_sample(env)
         sql('''INSERT INTO public."User" VALUES
             ('alice', '["bool",false]'), ('bob', '["bool",false]'), ('root', '["bool",true]');
         INSERT INTO public."Post" ("_nyxis_id", author, title, body, published) VALUES

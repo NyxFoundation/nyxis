@@ -35,10 +35,17 @@ structure Error where
 
 instance : ToString Error := ⟨fun e => s!"{e.pos}: {e.msg}"⟩
 
+/-- The position at the end of a document given as its characters (for error reporting): the line after the last line
+    break, and the column after the last character of that line. -/
+def endPosChars (cs : List Char) : Pos := go cs 1 1
+where
+  go : List Char → Nat → Nat → Pos
+    | [], line, col => ⟨line, col⟩
+    | '\n' :: rest, line, _ => go rest (line + 1) 1
+    | _ :: rest, line, col => go rest line (col + 1)
+
 /-- The position at the end of the document (for error reporting). -/
-def endPos (s : String) : Pos :=
-  let lines := s.splitOn "\n"
-  ⟨lines.length, (lines.getLast?.map String.length).getD 0 + 1⟩
+def endPos (s : String) : Pos := endPosChars s.toList
 
 /-! ## Tokens -/
 
@@ -173,26 +180,26 @@ def unescapePattern (raw : String) : Except String Pattern :=
 /-! ## Basic parser operations -/
 
 structure PState where
-  toks : Array Tok
-  i : Nat
+  toks : List Tok
+  size : Nat
   eof : Pos
 
 abbrev P := StateT PState (Except Error)
 
 def cur : P (Option Tok) := do
   let s ← get
-  return s.toks[s.i]?
+  return s.toks.head?
 
 def peekAt (n : Nat) : P (Option Tok) := do
   let s ← get
-  return s.toks[s.i + n]?
+  return s.toks[n]?
 
 def curPos : P Pos := do
   match ← cur with
   | some t => return t.pos
   | none => return (← get).eof
 
-def advance : P Unit := modify fun s => { s with i := s.i + 1 }
+def advance : P Unit := modify fun s => { s with toks := s.toks.tail }
 
 def fail (msg : String) : P α := do
   throw ⟨← curPos, msg⟩
@@ -241,7 +248,7 @@ def manyWhileAux (cond : P Bool) (item : P α) : Nat → P (List α)
 
 /-- Repeats `item` while `cond` holds. Fuel is the number of tokens. -/
 def manyWhile (cond : P Bool) (item : P α) : P (List α) := do
-  manyWhileAux cond item ((← get).toks.size + 1)
+  manyWhileAux cond item ((← get).size + 1)
 
 /-- The first duplicated name. -/
 def firstDuplicate (names : List String) : Option String :=
@@ -251,11 +258,15 @@ where
     | [], _ => none
     | n :: rest, seen => if seen.contains n then some n else go rest (n :: seen)
 
-/-- Applies the parser to the token sequence and checks that it consumed everything up to the end of the document. -/
-def runToEnd (parser : P α) (toks : Array Tok) (source : String) (what : String) : Except Error α := do
-  let (value, st) ← parser.run ⟨toks, 0, endPos source⟩
-  if st.i < toks.size then
-    throw ⟨(toks[st.i]!).pos, s!"expected the end of the {what}"⟩
+/-- The parser state at the start of a token sequence. -/
+def PState.start (toks : List Tok) (eof : Pos) : PState := ⟨toks, toks.length, eof⟩
+
+/-- Applies the parser to the token sequence and checks that it consumed everything up to the end of the document
+    (`eof` is the position reported when the tokens run out). -/
+def runToEnd (parser : P α) (toks : List Tok) (eof : Pos) (what : String) : Except Error α := do
+  let (value, st) ← parser.run (PState.start toks eof)
+  if let t :: _ := st.toks then
+    throw ⟨t.pos, s!"expected the end of the {what}"⟩
   return value
 
 end Nyxis.CedarLex

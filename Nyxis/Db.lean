@@ -58,8 +58,10 @@ The approved schema declares named destinations (reserved companions with `@exte
 `entity Stripe;`; not tables) and declares calls with the effect
 `@effect("call <destination> <method> <path | url: column> T(column, …) (sync [<seconds>s] -> <record type> | async)")`.
 A destination has a base URL (`base`; without one, the value of a String column of the target row becomes the
-destination via `url: column` — the former Webhook form) and an authentication method (only the environment variable
-name appears in the approved schema; the value is a core setting). Handlers can assemble neither URLs nor headers. -/
+destination via `url: column` — the former Webhook form), an authentication method (only the environment variable
+name appears in the approved schema; the value is a core setting), the format of the bodies sent to it (JSON or
+form-encoded) and, optionally, the name of the header that carries an idempotency key whose value nyxis determines.
+Handlers can assemble neither URLs nor headers. -/
 
 /-- A call's HTTP method. -/
 inductive CallMethod where
@@ -94,11 +96,56 @@ inductive DestinationAuth where
   | header (name env : String)
   deriving Repr, DecidableEq
 
+/-- The format in which the bodies of calls to a destination are sent. nyxis provides these named formats and the
+    approved schema chooses one per destination (`body: json | form`); the handler cannot choose. `json` is a JSON
+    object (`Content-Type: application/json`); `form` is `application/x-www-form-urlencoded`, with nested values written
+    in bracket notation (`name[0]`, `name[key]`). -/
+inductive CallBody where
+  | json
+  | form
+  deriving Repr, DecidableEq
+
+/-- The signature scheme of notifications received from an external service. nyxis provides these named schemes and the
+    approved schema chooses one per service (`signature: <scheme> <ENV_VAR_NAME>`); applications write no verification
+    code. Every scheme is HMAC-SHA256 over the raw request body computed with OpenSSL's libcrypto.
+    `stripeV1` (`stripe-v1`): the header `Stripe-Signature: t=<unix seconds>,v1=<hex>[,v1=<hex>…]`, where each `v1` is
+    the lowercase hex HMAC-SHA256 of `<t>.<raw body>` under the secret, and `t` must be within the core setting's
+    tolerance of the current time. -/
+inductive SignatureScheme where
+  | stripeV1
+  deriving Repr, DecidableEq
+
+/-- Where a received notification's ID is read: a request header (`header <header-name>`) or a top-level key of the JSON
+    body (`body <key>`). -/
+inductive EventIdAt where
+  | header (name : String)
+  | body (key : String)
+  deriving Repr, DecidableEq
+
+/-- Receiving notifications from an external service (`receive: <path>; signature: <scheme> <ENV_VAR_NAME>;
+    event: header <header-name> | body <key>` in `@external`). Requests to `path` are verified by nyxis's connection
+    code before the handler (`Nyxis.Internal.Receive`); a verified request's principal is the service itself
+    (`<Name>::"<Name>"`), never one decided from a JWT. Only the environment variable name of the secret appears in the
+    approved schema; its value is a core setting. -/
+structure Receive where
+  path : String
+  scheme : SignatureScheme
+  secret : String
+  event : EventIdAt
+  deriving Repr, DecidableEq
+
 /-- A named destination (`@external`). `base` is a fixed base URL starting with `https://` (with no trailing `/`). A
-    destination without `base` can only be used by `url: column` calls. -/
+    destination without `base` can only be used by `url: column` calls. `body` is the format of the bodies sent to it
+    (JSON unless declared otherwise). `idempotency` is the name of the header that carries an idempotency key
+    (`idempotency: <header-name>`; absent unless declared): nyxis determines the key's value from the request's unique
+    ID, and the handler can set neither the header nor its value. `receive` declares that nyxis accepts signed
+    notifications from this service (absent unless declared); only then can the type be the principal of an action. -/
 structure Destination where
   base : Option String
   auth : DestinationAuth
+  body : CallBody := .json
+  idempotency : Option String := none
+  receive : Option Receive := none
   deriving Repr, DecidableEq
 
 /-- How a call's destination is determined. -/

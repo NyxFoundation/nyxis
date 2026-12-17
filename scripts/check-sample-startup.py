@@ -23,6 +23,8 @@ REFUSED = f'host=127.0.0.1 port=1 connect_timeout=1 password={SENTINEL}'
 
 
 def rejected(args, config=None, message='', issuer=ISSUER):
+    """Startup is refused: exit 1, nothing on stdout, and exactly the one fixed log line `nyxis start refused: <message>`
+    on stderr (naming only the setting, never its value)."""
     global checks
     env = dict(ENV)
     if config is not None:
@@ -31,8 +33,9 @@ def rejected(args, config=None, message='', issuer=ISSUER):
         env['NYXIS_SUPABASE_ISSUER'] = issuer
     run = subprocess.run([str(BINARY), *args], env=env, capture_output=True, timeout=10)
     output = (run.stdout + run.stderr).decode('utf-8')
-    assert run.returncode != 0, 'invalid startup accepted'
-    assert message in output, 'missing expected startup diagnostic'
+    assert run.returncode == 1, ('invalid startup accepted', args, run.returncode)
+    assert run.stdout == b'', ('output on stdout during a refused startup', args)
+    assert run.stderr.decode('utf-8') == 'nyxis start refused: ' + message + '\n', ('the refusal line', args, run.stderr)
     assert SENTINEL not in output, 'credentials leaked during startup'
     checks += 1
 
@@ -41,8 +44,8 @@ rejected([], message='NYXIS_DATABASE_URL is required')
 rejected([], '', 'NYXIS_DATABASE_URL is invalid')
 rejected([], ' \t ', 'NYXIS_DATABASE_URL is invalid')
 for port in ['0', '65536', '-1', SENTINEL]:
-    rejected([port], REFUSED, 'port')
-rejected(['8080', SENTINEL], REFUSED, 'usage: sample [port]')
+    rejected([port], REFUSED, 'arguments are not [port]')
+rejected(['8080', SENTINEL], REFUSED, 'arguments are not [port]')
 rejected([], REFUSED, 'NYXIS_SUPABASE_ISSUER is required', issuer=None)
 for issuer in ['', ' \t ', 'http://localhost/auth/v1',
                'https://localhost/auth/v1/', 'https://localhost/auth/v1?secret=' + SENTINEL,
@@ -83,4 +86,21 @@ try:
 finally:
     out, err = nyxis_local.stop_output(proc)
     assert SENTINEL.encode() not in out + err, 'credentials leaked in sample logs'
+# The log of a started server: the fixed `nyxis started` line, one `nyxis request` line per request (method, the
+# declared action its handler calls first — `-` for a request without a handler or one that never reached the
+# authenticated backend — and status; no path, query, header or body), and `nyxis jwks: unavailable` once for the one
+# request carrying a Bearer token
+# (the issuer at port 1 does not answer), written before that request's line. Each request answered 503 because the
+# database refuses connections writes the fixed `nyxis database: unreachable` once, before its request line (the guard of
+# the applied sources probes without a line; neither the connection string nor libpq's message is written). Nothing
+# else is written to standard error.
+logged = err.decode('utf-8').splitlines()
+R = nyxis_local.request
+DB = 'nyxis database: unreachable'
+nyxis_local.match_log(logged, [f'nyxis started: port {PORT}', R('GET', 200), DB, R('GET', 503, 'readPost'),
+                               'nyxis jwks: unavailable', DB, R('GET', 503, 'readPost'),
+                               DB, R('POST', 503, 'createPost'), DB, R('GET', 503),
+                               DB, R('POST', 503), R('POST', 400), R('GET', 200)])
+assert out == b'', ('output on stdout', out)
+checks += 1
 print(f'check-sample-startup: {checks} checks passed (actual sample + libpq refusal; no Supabase)')

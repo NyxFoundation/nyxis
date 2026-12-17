@@ -39,14 +39,7 @@ EXPECTED_D1 = {
 
 
 def sql(statement, database='postgres'):
-    result = subprocess.run(
-        ['docker', '--context', 'desktop-linux', 'exec', '-i', 'supabase_db_nyxis',
-         'psql', '-X', '-U', 'postgres', '-d', database, '-At', '-v', 'ON_ERROR_STOP=1'],
-        input=statement.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=ENV, timeout=30)
-    if result.returncode:
-        raise RuntimeError('local test SQL failed (diagnostics withheld)')
-    return result.stdout.decode().strip()
+    return nyxis_local.sql(statement, database, env=ENV)
 
 
 def expect(condition, what):

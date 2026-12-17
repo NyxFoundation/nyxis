@@ -387,6 +387,57 @@ theorem mem_matchingRows_iff (s : Store) (table : Table) (filters : List Filter)
 def RowsAgree (s₁ s₂ : Store) (table : Table) (filters : List Filter) : Prop :=
   ∀ kv, kv ∈ matchingRows s₁ table filters ↔ kv ∈ matchingRows s₂ table filters
 
+/-! ### Canonical states
+
+A `Store` is a list-based map, and `Store.rows` takes rows in the order of that list. For a canonical map
+(`Map.WellFormed`: strictly sorted by entity UID, as `Map.make` builds it) the rows of one table come in primary-key
+order, so two canonical states whose rows matching a filter agree as sets return the same sequence of rows. This turns
+the set agreement recorded for a fetched filter (`RowsAgree`) into the agreement of the row sequences that lists and
+constraint decisions look at. The operations of the model keep a state canonical (`Store.apply_wf`). -/
+
+/-- In a canonical state, the rows of one table are strictly sorted by primary key. -/
+theorem _root_.Nyxis.Db.Store.rows_sortedBy (s : Store) (hwf : s.WellFormed) (table : Table) :
+    (s.rows table).SortedBy (fun kv => (⟨table, kv.1⟩ : EntityUID)) := by
+  have hs : s.toList.SortedBy Prod.fst := Map.wf_iff_sorted.mp hwf
+  unfold Store.rows
+  rw [List.filterMap_filterMap]
+  refine List.filterMap_sortedBy (f := Prod.fst) ?_ hs
+  intro x y hxy
+  cases hty : x.1.ty == table with
+  | false => simp [hty] at hxy
+  | true =>
+    simp only [hty, ↓reduceIte, Option.bind_some, Option.map_eq_some_iff] at hxy
+    obtain ⟨row, _, rfl⟩ := hxy
+    have := eq_of_beq hty
+    obtain ⟨⟨ty, eid⟩, r⟩ := x
+    simp only at this ⊢
+    rw [this]
+
+/-- Placing a row yields a canonical state. -/
+theorem _root_.Nyxis.Db.Store.put_wf (s : Store) (t : Table) (k : Key) (row : Row) : (s.put t k row).WellFormed :=
+  Map.make_wf _
+
+/-- Removing a row keeps a state canonical. -/
+theorem _root_.Nyxis.Db.Store.remove_wf (s : Store) (hwf : s.WellFormed) (t : Table) (k : Key) :
+    (s.remove t k).WellFormed := by
+  rw [Map.wf_iff_sorted] at hwf ⊢
+  exact List.filter_sortedBy _ hwf
+
+/-- Applying a DB operation keeps a state canonical. -/
+theorem _root_.Nyxis.Db.Store.apply_wf (s : Store) (hwf : s.WellFormed) (op : Operation) :
+    (s.apply op).1.WellFormed := by
+  cases op <;> simp only [Store.apply] <;> split <;>
+    first | exact hwf | exact Store.put_wf .. | exact Store.remove_wf _ hwf ..
+
+/-- Two canonical states whose rows matching the filters agree as sets return the same sequence of matching rows. -/
+theorem matchingRows_eq_of_agree {s₁ s₂ : Store} (h₁ : s₁.WellFormed) (h₂ : s₂.WellFormed)
+    {table : Table} {filters : List Filter} (h : RowsAgree s₁ s₂ table filters) :
+    matchingRows s₁ table filters = matchingRows s₂ table filters := by
+  apply List.sortedBy_equiv_implies_eq (fun kv : Key × Row => (⟨table, kv.1⟩ : EntityUID))
+  · exact List.filter_sortedBy _ (Store.rows_sortedBy s₁ h₁ table)
+  · exact List.filter_sortedBy _ (Store.rows_sortedBy s₂ h₂ table)
+  · exact ⟨fun kv hkv => (h kv).mp hkv, fun kv hkv => (h kv).mpr hkv⟩
+
 /-- If an entity's membership rows are the same as sets in two states, the parent references obtained from the
     membership rows are also the same as sets. -/
 theorem membershipRefs_mem (mc : MembershipColumns) (s₁ s₂ : Store) (u : EntityUID)
@@ -697,6 +748,118 @@ theorem reach_eq (e₁ e₂ : Entities) (work : Set EntityUID) :
     right
     rw [← heds] at hed
     exact List.mem_mem_implies_mem_mapUnion hu hed
+
+/-- The set of entities reachable from a work set only shrinks when entities are taken away: if every entity of `e₁` is
+    also an entity of `e₂` and refers to the same entities through its attributes and tags (`EntityData.sliceEUIDs`;
+    ancestors are not followed), every entity reachable on `e₁` is reachable on `e₂`. -/
+theorem reach_subset (e₁ e₂ : Entities)
+    (h : ∀ u d₁, e₁.find? u = some d₁ → ∃ d₂, e₂.find? u = some d₂ ∧ d₁.sliceEUIDs = d₂.sliceEUIDs) :
+    ∀ (n : Nat) (work : Set EntityUID), ∀ u ∈ Entities.sliceAtLevel.sliceAtLevel e₁ work n,
+      u ∈ Entities.sliceAtLevel.sliceAtLevel e₂ work n
+  | 0, _, u, hu => by
+    simp only [Entities.sliceAtLevel.sliceAtLevel] at hu
+    exact absurd hu (Set.not_mem_empty u)
+  | n + 1, work, u, hu => by
+    simp only [Entities.sliceAtLevel.sliceAtLevel] at hu ⊢
+    rw [Set.mem_union] at hu ⊢
+    rcases hu with hu | hu
+    · exact Or.inl hu
+    · right
+      rw [List.mem_mapUnion_iff_mem_exists] at hu
+      obtain ⟨d₁, hd, hu⟩ := hu
+      obtain ⟨x, hx, hf⟩ := List.mem_filterMap.mp hd
+      obtain ⟨d₂, hf₂, hs⟩ := h x d₁ hf
+      have := reach_subset e₁ e₂ h n d₁.sliceEUIDs u hu
+      rw [hs] at this
+      exact List.mem_mem_implies_mem_mapUnion this (List.mem_filterMap.mpr ⟨x, hx, hf₂⟩)
+
+/-- The set of entities reachable from a work set only grows with the level. -/
+theorem reach_mono (es : Entities) :
+    ∀ (n m : Nat) (work : Set EntityUID), n ≤ m → ∀ u ∈ Entities.sliceAtLevel.sliceAtLevel es work n,
+      u ∈ Entities.sliceAtLevel.sliceAtLevel es work m
+  | 0, _, _, _, u, hu => by
+    simp only [Entities.sliceAtLevel.sliceAtLevel] at hu
+    exact absurd hu (Set.not_mem_empty u)
+  | n + 1, 0, _, h, _, _ => by omega
+  | n + 1, m + 1, work, h, u, hu => by
+    rw [Entities.sliceAtLevel.sliceAtLevel.eq_2, Set.mem_union] at hu
+    rw [Entities.sliceAtLevel.sliceAtLevel.eq_2, Set.mem_union]
+    rcases hu with hu | hu
+    · exact Or.inl hu
+    · right
+      rw [List.mem_mapUnion_iff_mem_exists] at hu
+      obtain ⟨d, hd, hu⟩ := hu
+      exact List.mem_mem_implies_mem_mapUnion (reach_mono es n m d.sliceEUIDs (by omega) u hu) hd
+
+/-- The last step of a reachable entity: an entity reachable within `n + 1` steps is in the work set, or an entity
+    reachable within `n` steps refers to it through its attributes or tags. -/
+theorem reach_last (es : Entities) :
+    ∀ (n : Nat) (work : Set EntityUID), ∀ u ∈ Entities.sliceAtLevel.sliceAtLevel es work (n + 1),
+      u ∈ work ∨ ∃ v ∈ Entities.sliceAtLevel.sliceAtLevel es work n, ∃ d, es.find? v = some d ∧ u ∈ d.sliceEUIDs
+  | 0, work, u, hu => by
+    rw [Entities.sliceAtLevel.sliceAtLevel.eq_2, Set.mem_union] at hu
+    rcases hu with hu | hu
+    · exact Or.inl hu
+    · rw [List.mem_mapUnion_iff_mem_exists] at hu
+      obtain ⟨d, _, hu⟩ := hu
+      simp only [Entities.sliceAtLevel.sliceAtLevel] at hu
+      exact absurd hu (Set.not_mem_empty u)
+  | n + 1, work, u, hu => by
+    rw [Entities.sliceAtLevel.sliceAtLevel.eq_2, Set.mem_union] at hu
+    rcases hu with hu | hu
+    · exact Or.inl hu
+    · rw [List.mem_mapUnion_iff_mem_exists] at hu
+      obtain ⟨d, hd, hu⟩ := hu
+      obtain ⟨x, hx, hf⟩ := List.mem_filterMap.mp hd
+      have hxw : x ∈ work := (Set.mem_elts_iff_mem_set x work).mp hx
+      right
+      rcases reach_last es n d.sliceEUIDs u hu with hin | ⟨v, hv, d', hf', hu'⟩
+      · exact ⟨x, Cedar.Thm.in_work_then_in_slice hxw, d, hf, hin⟩
+      · refine ⟨v, ?_, d', hf', hu'⟩
+        rw [Entities.sliceAtLevel.sliceAtLevel.eq_2, Set.mem_union]
+        exact Or.inr (List.mem_mem_implies_mem_mapUnion hv hd)
+
+/-- One more step: an entity referred to by an entity reachable within `n` steps is reachable within `n + 1` steps. -/
+theorem reach_extend (es : Entities) :
+    ∀ (n : Nat) (work : Set EntityUID) (v : EntityUID) (d : EntityData) (u : EntityUID),
+      v ∈ Entities.sliceAtLevel.sliceAtLevel es work n → es.find? v = some d → u ∈ d.sliceEUIDs →
+      u ∈ Entities.sliceAtLevel.sliceAtLevel es work (n + 1)
+  | 0, _, v, _, _, hv, _, _ => by
+    simp only [Entities.sliceAtLevel.sliceAtLevel] at hv
+    exact absurd hv (Set.not_mem_empty v)
+  | n + 1, work, v, d, u, hv, hf, hu => by
+    rw [Entities.sliceAtLevel.sliceAtLevel.eq_2, Set.mem_union] at hv
+    rw [Entities.sliceAtLevel.sliceAtLevel.eq_2, Set.mem_union]
+    right
+    rcases hv with hv | hv
+    · have hd : d ∈ work.elts.filterMap es.find? :=
+        List.mem_filterMap.mpr ⟨v, (Set.mem_elts_iff_mem_set v work).mpr hv, hf⟩
+      exact List.mem_mem_implies_mem_mapUnion (Cedar.Thm.in_work_then_in_slice hu) hd
+    · rw [List.mem_mapUnion_iff_mem_exists] at hv
+      obtain ⟨d0, hd0, hv⟩ := hv
+      exact List.mem_mem_implies_mem_mapUnion (reach_extend es n d0.sliceEUIDs v d u hv hf hu) hd0
+
+/-- **One round of answers closes one more level.** Let `e` and `kn` be the decision's entities and the answered
+    entities before a round, `e'` and `kn'` after it. If every entity reachable within `i` steps on `e` is answered
+    (`hP`), answered entities are the same entity in `e'` (`hfind`), and the round answers every entity reachable
+    within `L` steps on `e` (`hnew`), then for `i < L` every entity reachable within `i + 1` steps on `e'` is answered
+    after the round: its last step starts from an entity reachable within `i` steps, which is the same entity in `e`,
+    so it was reachable on `e` within `i + 1 ≤ L` steps. -/
+theorem closedAt_step (e e' : Entities) (kn kn' : EntityUID → Bool) (work : Set EntityUID) (L i : Nat)
+    (hi : i < L)
+    (hP : ∀ u ∈ Entities.sliceAtLevel.sliceAtLevel e work i, kn u = true)
+    (hfind : ∀ u, kn u = true → e.find? u = e'.find? u)
+    (hnew : ∀ u ∈ Entities.sliceAtLevel.sliceAtLevel e work L, kn' u = true) :
+    ∀ u ∈ Entities.sliceAtLevel.sliceAtLevel e' work (i + 1), kn' u = true := by
+  have heq := reach_eq e e' work i (fun u hu => hfind u (hP u hu))
+  intro u hu
+  apply hnew
+  rcases reach_last e' i work u hu with hw | ⟨v, hv, d, hf, hud⟩
+  · obtain ⟨L', rfl⟩ : ∃ L', L = L' + 1 := ⟨L - 1, by omega⟩
+    exact Cedar.Thm.in_work_then_in_slice hw
+  · rw [← heq] at hv
+    rw [← hfind v (hP v hv)] at hf
+    exact reach_mono e (i + 1) L work (by omega) u (reach_extend e i work v d u hv hf hud)
 
 /-- The restricted decision materials (slice) are equal for two sets of decision entities whose `find?` agrees on each
     reachable entity. -/

@@ -30,7 +30,14 @@ column only through a second judged action (`recordSummary`: an empty summary is
 call was sent), a non-2xx answer reaches the handler and is mapped to 424; denied subjects get 403 and
 no request reaches the mock. `PATCH /docs/{id}` adds an `async` call: every permitted edit leaves exactly
 one `_nyxis_outbox` row written in the request's transaction, nyxis's internal loop delivers it to the
-mock after COMMIT, denied edits leave none, and the secrets are stored nowhere). Mail goes through the sample's approved
+mock after COMMIT, denied edits leave none, and the secrets are stored nowhere) and plans (an org is on `free` or
+`pro`, and summaries are permitted only on `pro`. The schema's third destination, the billing service, is both called
+and received from: an owner applies with a `sync` call whose body arrives as a form with the configured key and an
+idempotency key nyxis determined, and applying changes no row. The plan changes only when a notification signed with
+the service's secret arrives at the declared receive path — this script plays the service and signs with HMAC-SHA256;
+an unsigned, wrongly signed, altered or stale notification gets the fixed 401 and changes nothing, a notification
+delivered again is answered without being applied a second time, even after a later one changed the plan back, and
+no user, an owner included, can write the plan over HTTP: 403). Mail goes through the sample's approved
 curl to the local Mailpit SMTP port and is observed through Mailpit's HTTP API. The sample reaches
 Storage only through the same HTTPS relay as the JWKS (local Storage speaks plain HTTP); the relay
 checks that the sample sends the service_role key and only requests under the test bucket. Only this
@@ -39,11 +46,14 @@ addresses stays in Mailpit). No real project is contacted. Run after `lake build
 examples/team-docs/backend via python3 scripts/local-supabase.py --exec python3 <this script>.
 """
 from contextlib import ExitStack
+import hashlib
+import hmac
 import http.client
 import http.server
 import json
 import os
 from pathlib import Path
+import re
 import ssl
 import subprocess
 import sys
@@ -74,6 +84,11 @@ MOCK_PORT = 18118
 MOCK = 'https://localhost:%d' % MOCK_PORT
 SUMMARIZER_SECRET = 'summarizer-' + uuid.uuid4().hex
 AUDIT_SECRET = 'audit-' + uuid.uuid4().hex
+# The billing service of the schema: the key nyxis sends when calling it, and the secret the service signs its
+# notifications with (this script plays the service). The receive path is the schema's.
+BILLING_KEY = 'billing-key-' + uuid.uuid4().hex
+BILLING_SIGNING_SECRET = 'billing-signing-' + uuid.uuid4().hex
+HOOK = '/hooks/billing'
 OUTBOX_INTERVAL = 1
 ENV = nyxis_local.scrub_docker_env(os.environ.copy())
 NAMES = ('owner', 'editor', 'viewer', 'multi', 'outsider', 'guest')
@@ -105,6 +120,8 @@ def make_mock():
                 return 'summarizer'
             if authorization == 'Bearer ' + AUDIT_SECRET:
                 return 'audit'
+            if authorization == 'Bearer ' + BILLING_KEY:
+                return 'billing'
             return 'mismatch'
 
         def body(self):
@@ -112,6 +129,8 @@ def make_mock():
             if length is None:
                 return None
             raw = self.rfile.read(int(length))
+            if self.headers.get('Content-Type') == 'application/x-www-form-urlencoded':
+                return {'form': raw.decode(), 'idempotency': self.headers.get('Idempotency-Key')}
             if self.headers.get('Content-Type') != 'application/json':
                 return 'content-type:' + str(self.headers.get('Content-Type'))
             try:
@@ -142,6 +161,11 @@ def make_mock():
                 return self.respond(200, json.dumps(answer).encode())
             if self.command == 'POST' and self.path.startswith('/audit/v1/docs/') and self.path.endswith('/updated'):
                 return self.respond(202, b'{"accepted":true}')
+            if self.command == 'POST' and self.path.startswith('/billing/v1/checkouts/') and isinstance(body, dict) \
+                    and 'form' in body:
+                # `url` is declared optional and answered null (read as absent); `object` / `livemode` are undeclared.
+                answer = {'id': checkout_id(self.path, body['idempotency']), 'object': 'checkout', 'url': None, 'livemode': False}
+                return self.respond(200, json.dumps(answer).encode())
             return self.respond(404, b'{"error":"unknown"}')
 
         do_GET = handle_request
@@ -151,6 +175,39 @@ def make_mock():
         do_DELETE = handle_request
 
     return Handler
+
+
+def checkout_id(path, idempotency):
+    """The ID the mock billing service answers for a checkout (the test's own formula)."""
+    return 'co_' + hashlib.sha256((path + '|' + str(idempotency)).encode()).hexdigest()[:16]
+
+
+def signature(secret, timestamp, body):
+    """The billing service's `Stripe-Signature` value for `body` (bytes) signed at `timestamp` (scheme stripe-v1)."""
+    tag = hmac.new(secret.encode(), str(timestamp).encode() + b'.' + body, hashlib.sha256).hexdigest()
+    return 't=%d,v1=%s' % (timestamp, tag)
+
+
+def notify(body, headers):
+    """One POST to the receive path, the body bytes exactly as given (the billing service's side)."""
+    conn = http.client.HTTPConnection('127.0.0.1', PORT, timeout=10)
+    try:
+        conn.request('POST', HOOK, body, dict(headers, **{'Content-Type': 'application/json'}))
+        res = conn.getresponse()
+        return res.status, res.read().decode()
+    finally:
+        conn.close()
+
+
+def received():
+    """nyxis's record of processed notifications (service:notification ID), sorted."""
+    text = sql('SELECT string_agg(service || \':\' || event_id, \',\' ORDER BY event_id) FROM public."_nyxis_received";', DATABASE)
+    return text.split(',') if text else []
+
+
+def plan_of(org):
+    """The stored plan of an org row."""
+    return sql('SELECT "plan" #>> \'{1}\' FROM public."Org" WHERE "_nyxis_id" = ' + quote(org) + ';', DATABASE)
 
 
 def mock_requests(prefix):
@@ -219,14 +276,7 @@ def local_url(signed):
 
 
 def sql(statement, database='postgres'):
-    result = subprocess.run(
-        ['docker', '--context', 'desktop-linux', 'exec', '-i', 'supabase_db_nyxis',
-         'psql', '-X', '-U', 'postgres', '-d', database, '-At', '-v', 'ON_ERROR_STOP=1'],
-        input=statement.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        env=ENV, timeout=30)
-    if result.returncode:
-        raise RuntimeError('local test SQL failed (diagnostics withheld)')
-    return result.stdout.decode().strip()
+    return nyxis_local.sql(statement, database, env=ENV)
 
 
 def snapshot():
@@ -340,7 +390,8 @@ def verify(c, ids, service_id):
     acme = c.created('owner', '/orgs', {'name': 'Acme', 'owners': [ids['editor']], 'editors': 'x'}, '/orgs')
     assert is_uuid4(acme), 'org key is not a nyxis-generated UUID'
     org_row = c.expect('owner', 'GET', '/orgs/' + acme, 200)
-    assert org_row == {'name': 'Acme', 'owners': [ids['owner']], 'editors': acme + '/editors', 'viewers': acme + '/viewers'}, org_row
+    assert org_row == {'name': 'Acme', 'owners': [ids['owner']], 'editors': acme + '/editors', 'viewers': acme + '/viewers',
+                       'plan': 'free'}, org_row
     zen = c.created('outsider', '/orgs', {'name': 'Zen'}, '/orgs')
     solo = c.created('outsider', '/orgs', {'name': 'Solo'}, '/orgs')
     assert len({acme, zen, solo}) == 3, 'generated keys collide'
@@ -795,6 +846,180 @@ def verify(c, ids, service_id):
     c.expect('editor', 'PATCH', '/docs/' + str(uuid.uuid4()), 403, {'title': 'x'})
     print('edits: nyxis updatedAt, body-supplied timestamps ignored, editor/owner-only passed', flush=True)
 
+    # --- plans: applying is a form call to the billing service; only its verified notification changes the plan ---
+    before_billing = len(mock_requests('/billing/'))
+    before_summaries = len(mock_requests('/summarizer/'))
+    assert plan_of(acme) == 'free' and plan_of(zen) == 'free' and plan_of(solo) == 'free' and received() == []
+    row_checks += 1
+    p1 = c.created('editor', '/docs', {'org': acme, 'title': 'p1', 'body': 'p1 body'}, '/docs')
+    # On `free`, the summary call is denied even to the owner and the editors, and nothing reaches the summarizer.
+    for subject in ('owner', 'editor', 'multi'):
+        c.expect(subject, 'POST', '/docs/' + p1 + '/summary', 403)
+    assert len(mock_requests('/summarizer/')) == before_summaries, 'a summary was requested for an org on the free plan'
+    # No user writes the plan over HTTP: every subject, the owner included, gets 403 and no row changes. A valid
+    # signature on a path other than the receive path does not make the request the billing service's.
+    for subject in subjects:
+        c.expect(subject, 'PUT', '/orgs/' + acme + '/plan', 403, {'plan': 'pro'})
+    c.expect('outsider', 'PUT', '/orgs/' + zen + '/plan', 403, {'plan': 'pro'})       # zen's owner
+    c.expect('owner', 'PUT', '/orgs/' + acme + '/plan', 400, {})
+    proposal = json.dumps({'plan': 'pro'}).encode()
+    for subject in (anon, 'owner'):
+        before = snapshot()
+        headers = dict(c.headers(subject), **{'Stripe-Signature': signature(BILLING_SIGNING_SECRET, int(time.time()), proposal)})
+        got, _, _ = request('PUT', '/orgs/' + acme + '/plan', {'plan': 'pro'}, headers)
+        assert got == 403 and snapshot() == before, ('a signed request off the receive path', subject, got)
+        checks += 1
+        row_checks += 1
+    # A new org is on `free` whatever the body says.
+    orgs_before, teams_before = count('Org'), count('Team')
+    spare = c.created('guest', '/orgs', {'name': 'Guest & Co/α', 'plan': 'pro'}, '/orgs')
+    assert c.expect('guest', 'GET', '/orgs/' + spare, 200)['plan'] == 'free' and plan_of(spare) == 'free'
+    row_checks += 1
+    # Applying: only an owner, only for the owner's org. Denied subjects get 403 and nothing reaches the billing service.
+    for subject in ('editor', 'viewer', 'multi', 'outsider', 'guest', anon, forged):
+        c.expect(subject, 'POST', '/orgs/' + acme + '/checkout', 403)
+    c.expect('owner', 'POST', '/orgs/' + zen + '/checkout', 403)
+    c.expect('owner', 'POST', '/orgs/' + str(uuid.uuid4()) + '/checkout', 403)
+    assert len(mock_requests('/billing/')) == before_billing, 'a denied checkoutPlan reached the billing service'
+    checks += 1
+    # The owner: nyxis sends the declared column (the org's name) as a form body, with the configured bearer key and an
+    # idempotency key it determined (<the request's unique ID>-s<n>), to the declared URL; the answer is decoded to the
+    # declared type (the null `url` is absent, undeclared keys are dropped). Applying changes no row.
+    keys = []
+    for subject, org, form in (('owner', acme, 'name=Acme'), ('owner', acme, 'name=Acme'),
+                               ('guest', spare, 'name=Guest%20%26%20Co%2F%CE%B1')):
+        before = snapshot()
+        answer = c.expect(subject, 'POST', '/orgs/' + org + '/checkout', 200)
+        method, path, auth, body, clean = mock_requests('/billing/')[-1]
+        assert (method, path, auth, clean) == ('POST', '/billing/v1/checkouts/' + org, 'billing', True), (method, path, auth, clean)
+        assert body['form'] == form, body
+        match = re.fullmatch(r'([0-9a-f-]{36})-s([0-9]+)', body['idempotency'] or '')
+        assert match and is_uuid4(match.group(1)), body['idempotency']
+        assert answer == {'checkout': checkout_id(path, body['idempotency'])}, answer
+        assert snapshot() == before and received() == [], 'applying changed a row'
+        keys.append(body['idempotency'])
+        checks += 1
+        row_checks += 1
+    assert len(set(keys)) == 3 and len(mock_requests('/billing/')) == before_billing + 3, keys
+    assert plan_of(acme) == 'free'
+    c.expect('owner', 'POST', '/docs/' + p1 + '/summary', 403)                     # applied for, not yet on `pro`
+    c.expect('guest', 'DELETE', '/orgs/' + spare, 204)
+    assert count('Org') == orgs_before and count('Team') == teams_before
+    row_checks += 1
+
+    def event(kind, org, event_id=None):
+        return json.dumps({'id': event_id or 'evt_' + uuid.uuid4().hex, 'type': kind, 'org': org, 'livemode': False}).encode()
+
+    def deliver(body, secret=BILLING_SIGNING_SECRET, at=None, extra=None):
+        headers = {'Stripe-Signature': signature(secret, int(time.time()) if at is None else at, body)}
+        headers.update(extra or {})
+        return notify(body, headers)
+
+    def event_id(body):
+        return 'Billing:' + json.loads(body)['id']
+
+    # Notifications that are not the billing service's: the fixed 401, no record, every row as before, and the
+    # summary call stays denied. A user's JWT (the owner's) is not a signature.
+    activated = event('plan.activated', acme)
+    now = int(time.time())
+    altered = activated.replace(b'plan.activated', b'plan.activated ')
+    canceled_zen = event('plan.canceled', zen)
+    refusals = [
+        ('no signature', activated, {}),
+        ('signed with another secret', activated, {'Stripe-Signature': signature('another-' + uuid.uuid4().hex, now, activated)}),
+        ('signed with the calling key', activated, {'Stripe-Signature': signature(BILLING_KEY, now, activated)}),
+        ('body altered after signing', altered, {'Stripe-Signature': signature(BILLING_SIGNING_SECRET, now, activated)}),
+        ('another notification\'s signature', activated, {'Stripe-Signature': signature(BILLING_SIGNING_SECRET, now, canceled_zen)}),
+        ('older than the tolerance', activated, {'Stripe-Signature': signature(BILLING_SIGNING_SECRET, now - 400, activated)}),
+        ('the owner\'s JWT, no signature', activated, c.headers('owner')),
+        ('the owner\'s JWT, another secret', activated,
+         dict(c.headers('owner'), **{'Stripe-Signature': signature('another-' + uuid.uuid4().hex, now, activated)})),
+    ]
+    for label, body, headers in refusals:
+        before = snapshot()
+        got = notify(body, headers)
+        assert got == (401, 'notification rejected'), (label, got)
+        assert snapshot() == before and received() == [] and plan_of(acme) == 'free', (label, 'changed the DB')
+        checks += 1
+        row_checks += 1
+    c.expect('owner', 'POST', '/docs/' + p1 + '/summary', 403)
+    c.expect('editor', 'POST', '/docs/' + p1 + '/summary', 403)
+    assert len(mock_requests('/summarizer/')) == before_summaries
+    # A signed notification without its ID is refused with the fixed 400.
+    no_id = json.dumps({'type': 'plan.activated', 'org': acme}).encode()
+    before = snapshot()
+    assert deliver(no_id) == (400, 'notification rejected') and snapshot() == before and received() == []
+    checks += 1
+    row_checks += 1
+    # The billing service's notification: the plan changes, the notification is recorded once, and the summary call is
+    # permitted from the next request on — to the same subjects as before (the role conditions still apply), and only
+    # for this org.
+    assert deliver(activated) == (200, 'applied')
+    assert plan_of(acme) == 'pro' and plan_of(zen) == 'free' and received() == [event_id(activated)]
+    assert c.expect('viewer', 'GET', '/orgs/' + acme, 200)['plan'] == 'pro'
+    checks += 1
+    row_checks += 1
+    doc = c.expect('editor', 'GET', '/docs/' + p1, 200)
+    assert c.expect('editor', 'POST', '/docs/' + p1 + '/summary', 200) == {'summary': summary_of(doc['title'], doc['body'])}
+    assert len(mock_requests('/summarizer/')) == before_summaries + 1
+    for subject in ('viewer', 'outsider', 'guest', anon, forged):
+        c.expect(subject, 'POST', '/docs/' + p1 + '/summary', 403)
+    c.expect('outsider', 'POST', '/docs/' + z1 + '/summary', 403)                  # zen's owner: zen is on `free`
+    c.expect('owner', 'POST', '/orgs/' + acme + '/checkout', 403)                  # already on `pro`
+    assert len(mock_requests('/summarizer/')) == before_summaries + 1
+    assert len(mock_requests('/billing/')) == before_billing + 3
+    checks += 2
+    # The same notification delivered again (signed anew, as a service resends it): answered without running the
+    # handler, nothing changes.
+    before = snapshot()
+    assert deliver(activated, at=int(time.time()) + 1) == (200, 'notification already processed')
+    assert snapshot() == before and received() == [event_id(activated)]
+    checks += 1
+    row_checks += 1
+    # A cancellation sets the plan back; the summary call is denied again, even to the owner.
+    canceled = event('plan.canceled', acme)
+    assert deliver(canceled) == (200, 'applied')
+    assert plan_of(acme) == 'free' and received() == sorted([event_id(activated), event_id(canceled)])
+    c.expect('owner', 'POST', '/docs/' + p1 + '/summary', 403)
+    checks += 1
+    row_checks += 1
+    # The earlier activation delivered once more is not applied a second time: the plan stays `free`.
+    before = snapshot()
+    assert deliver(activated) == (200, 'notification already processed')
+    assert snapshot() == before and plan_of(acme) == 'free'
+    c.expect('editor', 'POST', '/docs/' + p1 + '/summary', 403)
+    checks += 1
+    row_checks += 1
+    # A type the app does not act on is answered 200 and recorded; no row changes. A notification for an org that does
+    # not exist is 404 and leaves no record (the service would send it again).
+    renamed = event('plan.renamed', acme)
+    before = snapshot()
+    assert deliver(renamed) == (200, 'ignored') and snapshot() == before
+    missing = event('plan.activated', str(uuid.uuid4()))
+    assert deliver(missing) == (404, 'not found') and snapshot() == before
+    assert received() == sorted([event_id(activated), event_id(canceled), event_id(renamed)])
+    checks += 2
+    row_checks += 2
+    # A new activation (a new notification ID) applies. A JWT sent along with a valid signature is not looked at: the
+    # viewer's token neither blocks the notification nor makes the viewer its principal.
+    again = event('plan.activated', acme)
+    assert deliver(again, extra=c.headers('viewer')) == (200, 'applied')
+    assert plan_of(acme) == 'pro' and plan_of(zen) == 'free' and plan_of(solo) == 'free'
+    assert received() == sorted([event_id(activated), event_id(canceled), event_id(renamed), event_id(again)])
+    c.expect('viewer', 'PUT', '/orgs/' + acme + '/plan', 403, {'plan': 'free'})
+    checks += 1
+    row_checks += 1
+    assert c.expect('multi', 'POST', '/docs/' + p1 + '/summary', 200) == {'summary': summary_of(doc['title'], doc['body'])}
+    c.expect('editor', 'DELETE', '/docs/' + p1, 204)
+    stored = sql('SELECT string_agg(to_jsonb(r)::text, \',\') FROM public."_nyxis_received" r;', DATABASE) + snapshot()
+    assert BILLING_SIGNING_SECRET not in stored and BILLING_KEY not in stored, 'a billing secret is stored'
+    row_checks += 1
+    print('plans: summaries denied on the free plan, owner-only checkout sent as a form with the configured key and a '
+          'fresh idempotency key and changing no row, unsigned / wrongly signed / altered / stale notifications 401 with '
+          'no change, a verified notification sets the plan and the policy follows it from the next request, a '
+          'redelivered notification is not applied twice (also after a cancellation), no user writes the plan (403) passed',
+          flush=True)
+
     # --- external API calls: a sync response written through a second judged action; async via the outbox ---
     before_sync = len(mock_requests('/summarizer/'))
     # Denied subjects: 403, no request reaches the summarizer, the summary column stays empty.
@@ -1098,6 +1323,9 @@ def main():
         schema_text = (BACKEND / 'schema.cedarschema').read_text()
         assert f'base: {MOCK}/summarizer; auth: bearer NYXIS_EXT_SUMMARIZER' in schema_text, 'schema destination differs'
         assert f'base: {MOCK}/audit; auth: bearer NYXIS_EXT_AUDIT' in schema_text, 'schema destination differs'
+        assert (f'base: {MOCK}/billing; auth: bearer NYXIS_EXT_BILLING; body: form; idempotency: Idempotency-Key; '
+                f'receive: {HOOK}; signature: stripe-v1 NYXIS_RECV_BILLING; event: body id') in schema_text, \
+            'schema billing service differs'
         config = tomllib.loads((ROOT / 'supabase/config.toml').read_text())
         assert config['auth']['jwt_issuer'] == issuer, 'local Auth issuer differs'
         assert config['storage']['enabled'] is True, 'local Storage must be enabled for attachments'
@@ -1117,6 +1345,8 @@ def main():
         env['NYXIS_JOB_INTERVAL_SECONDS'] = str(JOB_INTERVAL)
         env['NYXIS_EXT_SUMMARIZER'] = SUMMARIZER_SECRET   # the keys of the schema's two destinations (required at startup)
         env['NYXIS_EXT_AUDIT'] = AUDIT_SECRET
+        env['NYXIS_EXT_BILLING'] = BILLING_KEY               # the key for calling the billing service
+        env['NYXIS_RECV_BILLING'] = BILLING_SIGNING_SECRET   # the secret its notifications are signed with
         env['NYXIS_OUTBOX_INTERVAL_SECONDS'] = str(OUTBOX_INTERVAL)
         for name in ('CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'SSL_CERT_DIR'):
             env.pop(name, None)
@@ -1135,9 +1365,11 @@ def main():
             init = subprocess.run([str(BACKEND / '.lake/build/bin/initTeamDocsDatabase')], env=env,
                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
             assert init.returncode == 0, 'team-docs provisioning failed (diagnostics withheld)'
-            # The declared tables; nyxis's reserved outbox is checked separately below.
+            # The declared tables; nyxis's reserved outbox, applied history and record of processed notifications are
+            # checked separately below.
             columns = sql('''SELECT string_agg(table_name || '.' || column_name || ':' || data_type, ',' ORDER BY table_name, ordinal_position)
-                FROM information_schema.columns WHERE table_schema = 'public' AND table_name <> '_nyxis_outbox';''', DATABASE)
+                FROM information_schema.columns WHERE table_schema = 'public'
+                  AND table_name NOT IN ('_nyxis_outbox', '_nyxis_applied', '_nyxis_received');''', DATABASE)
             assert columns == ('Doc._nyxis_id:text,Doc.org:jsonb,Doc.title:jsonb,Doc.body:jsonb,Doc.shared:jsonb,'
                                'Doc.createdBy:jsonb,Doc.createdAt:jsonb,Doc.updatedAt:jsonb,Doc.attachment:jsonb,Doc.summary:jsonb,'
                                'Doc._nyxis_ref_org:text,Doc._nyxis_ref_createdBy:text,'
@@ -1146,11 +1378,18 @@ def main():
                                'Notification._nyxis_id:text,Notification.doc:jsonb,Notification.recipient:jsonb,Notification.subscription:jsonb,'
                                'Notification.email:jsonb,Notification.subject:jsonb,Notification.body:jsonb,Notification.sent:jsonb,'
                                'Notification._nyxis_ref_doc:text,Notification._nyxis_ref_recipient:text,Notification._nyxis_ref_subscription:text,'
-                               'Org._nyxis_id:text,Org.name:jsonb,Org.owners:jsonb,Org.editors:jsonb,Org.viewers:jsonb,'
+                               'Org._nyxis_id:text,Org.name:jsonb,Org.owners:jsonb,Org.editors:jsonb,Org.viewers:jsonb,Org.plan:jsonb,'
                                'Subscription._nyxis_id:text,Subscription.doc:jsonb,Subscription.user:jsonb,Subscription.email:jsonb,'
                                'Subscription._nyxis_ref_doc:text,Subscription._nyxis_ref_user:text,'
                                'Team._nyxis_id:text,Team.org:jsonb,Team.role:jsonb,Team._nyxis_ref_org:text,'
                                'User._nyxis_id:text,User.name:jsonb'), columns
+            # The initialization recorded the approved sources (the files themselves) as version 1 of the applied history,
+            # which the server checks at startup.
+            applied = sql('''SELECT json_agg(json_build_object('version', version, 'schema', schema, 'policies', policies))
+                FROM public."_nyxis_applied";''', DATABASE)
+            assert json.loads(applied) == [{'version': 1, 'schema': (BACKEND / 'schema.cedarschema').read_text(),
+                                            'policies': (BACKEND / 'policies.cedar').read_text()}], \
+                'team-docs initialization must record its approved sources as version 1'
             # nyxis's reserved outbox exists with its fixed shape (docs/external-calls.md §4.3) in every provisioned
             # database; team-docs' `async` call (announceDocUpdate) writes to it — checked in verify().
             outbox = sql('''SELECT string_agg(column_name || ':' || data_type, ',' ORDER BY ordinal_position)
@@ -1158,6 +1397,15 @@ def main():
             assert outbox == ('_nyxis_id:text,principal:text,action:text,target:text,destination:text,method:text,url:text,'
                               'body:jsonb,state:text,attempts:integer,next_at:timestamp with time zone,last_status:integer,'
                               'last_error:text,created_at:timestamp with time zone,sent_at:timestamp with time zone'), outbox
+            # The sources declare a receiving service, so the initialization also created nyxis's reserved record of
+            # processed notifications (docs/external-calls.md §4.4), empty; the column default of `Org.plan` is the
+            # migration's business only and is not left on the table.
+            received_shape = sql('''SELECT string_agg(column_name || ':' || data_type, ',' ORDER BY ordinal_position)
+                FROM information_schema.columns WHERE table_schema = 'public' AND table_name = '_nyxis_received';''', DATABASE)
+            assert received_shape == 'service:text,event_id:text,received_at:timestamp with time zone', received_shape
+            assert received() == []
+            assert sql('''SELECT count(*) FROM information_schema.columns WHERE table_schema = 'public'
+                AND table_name = 'Org' AND column_default IS NOT NULL;''', DATABASE) == '0'
             constraints = sql('''SELECT string_agg(constraint_name || ':' || constraint_type, ',' ORDER BY constraint_name)
                 FROM information_schema.table_constraints
                 WHERE table_schema = 'public' AND constraint_type IN ('UNIQUE', 'FOREIGN KEY');''', DATABASE)
@@ -1194,13 +1442,15 @@ def main():
         assert all(req == ('/auth/v1/.well-known/jwks.json', None, None) for req in trace), \
             'JWKS path/header boundary failed'
         assert len(storage_trace) >= 12 and all(service for _, service in storage_trace), 'Storage signing boundary failed'
-        assert all(clean and auth in ('summarizer', 'audit') for (_, _, auth, _, clean) in mock_record), \
+        assert all(clean and auth == path.split('/')[1] for (_, path, auth, _, clean) in mock_record), \
             'external API boundary failed (authentication header, Cookie or query string)'
         assert mock_record and edits_announced >= 4, 'external API calls were skipped'
+        assert len(mock_requests('/billing/')) == 3, 'the billing service was called an unexpected number of times'
     print(f'check-team-docs: {checks} HTTP + {row_checks} persistent-row/DB-constraint checks; {upstream[0]} HTTPS JWKS requests; '
           f'{len(storage_trace)} signed-URL requests to local Storage; notification mail captured by Mailpit over SMTP; '
           f'{len(mock_record)} requests to the mock external API ({len(mock_requests("/summarizer/"))} sync summaries, '
-          f'{len(mock_requests("/audit/"))} audit events delivered from the outbox for {edits_announced} permitted edits); '
+          f'{len(mock_requests("/audit/"))} audit events delivered from the outbox for {edits_announced} permitted edits, '
+          f'{len(mock_requests("/billing/"))} form-encoded checkouts); signed notifications of the mock billing service; '
           '6 Auth sessions/users, the test DB and the test bucket removed (actual team-docs sample, real Auth JWTs/clock/DB/Storage/SMTP)')
 
 

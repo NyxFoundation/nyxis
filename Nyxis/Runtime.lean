@@ -28,6 +28,12 @@ Scheduled jobs: an app can declare `Job`s (= `Generated → Handler Unit`; the s
 determined from the core settings, not a JWT) through the same path as `runHandler`. In the pure model, one trigger of a
 scheduled job is also an `AuthenticatedRequest` (`job := some i`: selects the `i`-th of `App.jobs` instead of routing),
 and the theorem states the same nine properties for triggers within the request sequence.
+
+Received notifications: a notification from an external service that passed the connection layer's signature check is
+also an `AuthenticatedRequest`. Its principal is that external service (an entity type for which the approved schema
+declares receiving; decided from the verified signature, not a JWT). The theorem quantifies over any principal, so it
+states the same nine properties for such requests within the request sequence. That the notification was really sent by
+that service is outside the theorem.
 -/
 
 namespace Nyxis.Runtime
@@ -77,7 +83,8 @@ structure App where
   jobs : List Job := []
 
 /-- An authenticated HTTP request, or one trigger of a scheduled job: the principal nyxis decided from the JWT (for a
-    scheduled job, the service principal decided from the core settings), the server-generated values nyxis decided for
+    scheduled job, the service principal decided from the core settings; for a received notification, the external
+    service whose signature the connection layer verified), the server-generated values nyxis decided for
     this request (the current time and a new unique ID), the request summary, the sequence of external effect results
     (signed URLs from Storage and responses from external APIs that the connection layer obtained; the handler cannot choose them), and, for a scheduled-job
     trigger, its index in `App.jobs` (`job`; `none` for HTTP requests; the connection layer's HTTP entry builds only
@@ -627,7 +634,8 @@ theorem trace_signed (app : App) (store : Store) (requests : List AuthenticatedR
     request's handler has an authorized call recorded by that call of the request that caused it (its content is
     `Payload.call`, determined, as in (8), from the approved schema's declarations, the target row, and the proposed
     values) (item (9) of the main theorem). The response value itself is arbitrary (`r.externals`) and does not change
-    decisions (`Authz.step_external_indep`). -/
+    that call's decision (`Authz.step_external_indep`); subsequent calls may depend on the response and are authorized
+    separately. -/
 theorem trace_called (app : App) (store : Store) (requests : List AuthenticatedRequest) :
     ∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, c.outcome.isCalled = true →
       ∃ e, (r, e) ∈ (trace app store requests).external ∧
@@ -641,6 +649,177 @@ theorem trace_called (app : App) (store : Store) (requests : List AuthenticatedR
   rw [← hout]; exact ho
 
 /-! ## Authorization safety -/
+
+/-- The recorded DB operation `i` is within the legitimate permissions of the request `r` that caused it: the principal
+    and the server-generated values used for its decision are that request's, and the operation is authorized
+    (`Authz.Authorized`). Read in full in (1) of `AuthorizationSafety`. -/
+def Legitimate (app : App) (r : AuthenticatedRequest) (i : Issued) : Prop :=
+  i.principal = r.principal ∧ i.generated = r.generated ∧ Authorized app.schema app.policies i
+
+/-- The recorded external effect `e` is within the legitimate permissions of the request `r` that caused it: the
+    principal and the server-generated values used for its decision are that request's, and the effect is authorized
+    (`Authz.ExternalAuthorized`). Read in full in (6) of `AuthorizationSafety`. -/
+def LegitimateExternal (app : App) (r : AuthenticatedRequest) (e : External) : Prop :=
+  e.principal = r.principal ∧ e.generated = r.generated ∧ ExternalAuthorized app.schema app.policies e
+
+/-- What the authorization safety theorem states: nine properties of the result `trace app store requests` of processing
+    the request sequence `requests` in order from the initial DB state `store` (the handlers' calls during that
+    processing are `traceCalls app store requests`). Each field is one property, with its plain-language reading. -/
+structure AuthorizationSafety (app : App) (store : Store) (requests : List AuthenticatedRequest) : Prop where
+  /--
+  (1) Legitimate permissions — every record `i` of a DB operation issued during processing (read, insert, update,
+  delete; a list is included as one read per returned row (the page), and granting permissions as an update of the
+  columns that represent permissions) satisfies `Legitimate app r i` for the request `r` that caused it, that is:
+
+  - `i.principal = r.principal` — the principal used for the decision is that request's authenticated principal (the
+    handler did not choose or substitute the principal).
+  - `i.generated = r.generated` — the server-generated values used for the decision (the current time and unique ID that
+    policies reference as `context.now` / `context.id`) are the ones nyxis decided for that request (the handler did not
+    forge the time or the ID).
+  - `Authorized app.schema app.policies i` — the operation is within the legitimate permissions. That is, the schema
+    declares an effect (`Schema.effectOf`) for the action `i.action` that decided the operation (the action the handler
+    called; for a cascading delete, the action declared in the approved schema — (5)), the issued operation `i.op` is
+    within the scope of that effect (`Operation.withinEffect`: the kind and table match, for updates the changed columns
+    fall within the declared columns, and for a list effect it is a read of a row of that table), and Cedar's policies
+    decided permit (`isPermitted` = cedar-spec's `isAuthorized`) on the decision materials nyxis assembled from the DB
+    state `i.store` at that time and the principal, server-generated values, action, and operation (`judgementRequest` /
+    `judgementEntities`: the principal from the JWT, the resource from the DB's current row, and the proposed values and
+    the server-generated values declared in the approved schema in the context). The entities of the decision materials
+    are the rows of the DB's current state that conform to the schema and the schema's actions (in tables for which the
+    approved schema declares columns pointing to parents, the values of those columns become ancestors of the row's
+    entity — decision materials for `in` in policies). The authorization layer's actual decision (`permits`) is made
+    only on the entities among them reachable from the request (`materials`), but that decision agrees with the decision
+    on the whole decision materials (`permits_authorized`, cedar-lean's slicing theorem), so this theorem is stated with
+    the decision on the whole. For a list, the target of the issued read is that row, so for each row it means "the
+    action was permitted to that principal for that row".
+  -/
+  authorized : ∀ r i, (r, i) ∈ (trace app store requests).issued → Legitimate app r i
+  /--
+  (2) Coherence — `Coherent`: the final DB state equals the result of applying the recorded operations in order to the
+  initial state `store` with `Store.apply`, and each record's `i.store` is the state just before that operation. That
+  is, only operations judged legitimate in (1) change the DB state, and each decision was made on the actual state at
+  that time (for a cascading delete, the state without the rows already deleted). Note that the following are not claims
+  of (2) but hold by definition (`Authz.stepOp` / `externalStep`): an operation that violates a uniqueness or
+  referential integrity constraint declared in the approved schema is not issued even if permitted, becomes
+  `Outcome.conflict`, and the state does not change. External effects (6) issue no DB operations, so by (2) they do not
+  change the state.
+  -/
+  coherent : Coherent store ((trace app store requests).issued.map Prod.snd) (trace app store requests).store
+  /--
+  (3) Where rows come from — for each call `c` made by the handler of each request `r` while processing the request
+  sequence (`traceCalls`: the action called `c.action`, the primary key passed `c.key`, the list query `c.query`, the DB
+  state at decision time `c.store`, and the result passed to the continuation `c.outcome`), for each (primary key, row)
+  pair `kv` that the result passed to the handler (`Call.entries` = `Outcome.entries`: for a successful read, the call's
+  primary key `c.key` and that row; for a list, each returned pair; otherwise none), there is a record `i` issued in the
+  same request `r`, `i` is within the legitimate permissions as in (1) (`Legitimate app r i`: with the principal and
+  server-generated values of that request), `i.action = c.action` (that call's action), `i.op` is a read of that primary
+  key `kv.1` (`.read table kv.1`), and row `kv.2` is the row with primary key `kv.1` in the DB state `i.store` just
+  before that read. That is, the rows passed to the handler (and hence to the HTTP response) are only the current rows
+  pointed to by permitted reads, with the primary key also being that read's (it cannot be combined with another row's
+  primary key), and each row a list returns is restricted to a row for which the action is permitted to that principal.
+  There is no path by which other rows referenced internally for decisions reach the handler.
+  -/
+  entries : ∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, ∀ kv ∈ c.entries,
+    ∃ i, (r, i) ∈ (trace app store requests).issued ∧ Legitimate app r i ∧
+      i.action = c.action ∧ ∃ table, i.op = .read table kv.1 ∧ i.store.find? table kv.1 = some kv.2
+  /--
+  (4) List counts and pages — if the result of call `c` is a list `Outcome.list rows total` (`ListResult`), then the
+  effect of `c.action` is a list (target table `table`), and for the candidates `permittedRows` (the rows of `table` in
+  the state at decision time `c.store` that match the filters (column equality and ordering) of the query `c.query` and
+  whose read is permitted to that principal for that action), the count `total` is the number of candidates, the
+  returned rows `rows` are the candidates sorted by the query's sort and paged (position and limit)
+  (`ListQuery.select`), and each candidate row is permitted to that principal for that action on the whole decision
+  materials. That is, filtering happens before the decision (without changing permits), the limit and position are
+  applied to the permitted rows (the page is never short by the number of rejected rows), and the count counts only
+  permitted rows.
+  -/
+  list : ∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, ∀ rows total, c.outcome = .list rows total →
+    ListResult app.schema app.policies r.principal r.generated c rows total
+  /--
+  (5) Where the deciding action comes from — each issued record `i` has a call `c` by the handler of the request `r`
+  that caused it (`traceCalls`), and `Authz.ActionOrigin`: either `i.action = c.action` (the action the handler called),
+  or there is a declaration `ref` among the approved schema's referential integrity declarations (`cascade` of
+  `@references`) with action `i.action`, and `i.op` is a delete of a row of that declaration's table `ref.table`. That
+  is, the only operations decided by an action the handler did not call are cascading deletes declared in the approved
+  schema (deletes of referencing rows that go away along with the delete of a referenced row), and they are, as in (1),
+  permitted on the state at that time for that declared action (which has that table's delete effect). If there is no
+  constraint violation (a conflict; this is decided first) and even one row removed by the cascade is not permitted, the
+  delete call that caused the cascade is rejected (`Outcome.denied`) and that call issues nothing (by the definitions of
+  `Authz.stepOp` / `cascadeRun`; what the other calls of the same request issued and the rest of the handler are
+  unaffected).
+  -/
+  origin : ∀ r i, (r, i) ∈ (trace app store requests).issued →
+    ∃ cs, (r, cs) ∈ traceCalls app store requests ∧ ∃ c ∈ cs, ActionOrigin app.schema c.action i
+  /--
+  (6) External effect records — every external effect `e` recorded during processing (issuing a signed upload / download
+  URL for an attachment, sending mail, an external API call; `trace.external`) satisfies `LegitimateExternal app r e`
+  for the request `r` that caused it, that is, `e.principal = r.principal` and `e.generated = r.generated` (the
+  principal and generated values are that request's), and `ExternalAuthorized app.schema app.policies e`: the schema
+  declares an effect `effect` for target table `e.table` for the action `e.action` the handler called, Cedar's policies
+  decided permit on that effect's decision materials (`Operation.ofEffect effect e.key e.values`: the same principal,
+  resource = the DB's current row, and context as a read of the target row `e.table::"e.key"`; for a `call` that takes
+  `context.values`, the values `e.values` the handler proposed are placed in `context.values`), and the content to issue
+  or send, `e.payload`, was decided by nyxis from that effect's declaration, the state at that time, and the generated
+  values (and the proposed values) (`Authz.payloadOf`; determined only for external effect declarations: for `upload` /
+  `download`, the object path `table/<primary key>/<name>` — the name is the request's unique ID for uploads and, for
+  downloads, the current value of the column the approved schema names with `@attachment("column")`; for
+  `mail T(recipient column; subject column, body column…)`, the recipient, subject, and body are the values of that
+  row's declared columns; for `call …`, the destination, method, URL, and body — as in (8)). That is, issuing signed
+  URLs, sending mail, and external API calls happen only for rows the policies permitted. The handler selects the
+  action and primary key and proposes values; it cannot independently supply the resulting path, bucket, recipient,
+  content, destination, URL, or headers. External effects issue no DB
+  operations (by the definition of `Authz.externalStep`) and do not change the state ((2)).
+  -/
+  external : ∀ r e, (r, e) ∈ (trace app store requests).external → LegitimateExternal app r e
+  /--
+  (7) Where signed URLs come from — if the result of call `c` is a signed URL `Outcome.signed url`, there is an external
+  effect `e` recorded in the same request `r`, `e` is authorized as in (6) (`LegitimateExternal app r e`), and
+  `e.action = c.action`, `e.key = c.key`, `e.store = c.store` (that call's action and primary key, and the state at
+  decision time). That is, the signed URLs passed to the handler (and hence to the HTTP response) are only those from
+  issuances permitted for that call. The URL's content (the string Storage returned) is not part of this theorem's
+  claims (`r.externals` is arbitrary). The actual URL contains the issued object's path (the object of `e.payload`), so
+  a download permit shows the handler the current value of the attachment column (the object name) — that is exactly the
+  scope the `download` effect declares (reaching the attachment of a permitted row), and the record of (6) states the
+  same path.
+  -/
+  signed : ∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, ∀ url, c.outcome = .signed url →
+    ∃ e, (r, e) ∈ (trace app store requests).external ∧ LegitimateExternal app r e ∧
+      e.action = c.action ∧ e.key = c.key ∧ e.store = c.store
+  /--
+  (8) Where call contents come from — if the content of a recorded external effect `e` is a call
+  `Payload.call destination method url body mode` (`Authz.CallRecorded app.schema e`), then the schema declares, for
+  target table `e.table` for the action `e.action` the handler called, a `call` effect with that destination
+  `destination`, method `method`, and execution timing `mode` (for `sync`, the response type; for `async`, no response),
+  together with how the destination is determined `target` (a fixed path, or the row's URL column), the body columns
+  `columns`, and whether it takes proposed values `proposes`; the destination `destination` is a destination `decl` the
+  schema declares with `@external` (a base URL and an authentication method; the authentication header's value is a core
+  setting and is not in the record); the target row `row` is in the state at decision time `e.store`; and nyxis decided
+  `url` from the destination's declaration and the fixed path (`{key}` is the primary key) or the value of the row's URL
+  column (`Nyxis.Db.callUrl`), and `body` from the names and values of the row's declared columns `columns` and, if
+  `proposes`, the proposed values `e.values` that passed the decision of (6) (`Authz.callBodyOf`; no body for `GET` /
+  `DELETE`). The handler selects the action and target primary key, and proposes values; the approved declarations
+  determine the destination, method and URL construction. The key may enter the URL through `{key}`, and the proposed
+  values may enter the body. The call has passed the policy decision for that action, target and `context.values`.
+  For an `async` call, the connection layer writes this
+  very record to the outbox and sends it after the COMMIT (with no re-decision at send time — the record is permitted as
+  in (6)).
+  -/
+  call : ∀ r e, (r, e) ∈ (trace app store requests).external → CallRecorded app.schema e
+  /--
+  (9) Where response values come from — if the result of call `c` is an external API response `Outcome.called value` /
+  `Outcome.calledError status body` (`c.outcome.isCalled`), there is an external effect `e` recorded in the same request
+  `r`, `e` is authorized as in (6) (`LegitimateExternal app r e`), `e.action = c.action`, `e.key = c.key`,
+  `e.store = c.store` (that call's action and primary key, and the state at decision time), and its content is a call
+  (`e.payload.kind = .call`; determined, as in (8), from the approved schema's declarations, the target row, and the
+  proposed values). The response value itself is arbitrary (it comes from `r.externals`) and is not part of this
+  theorem's claims. The response value does not change the operations, records, or state that call issues
+  (`Authz.step_external_indep`). The handler may use the response to choose later actions, primary keys, proposed values
+  and list queries; each later call is checked again by the authorization layer, and its issued DB operations satisfy
+  (1).
+  -/
+  called : ∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, c.outcome.isCalled = true →
+    ∃ e, (r, e) ∈ (trace app store requests).external ∧ LegitimateExternal app r e ∧
+      e.action = c.action ∧ e.key = c.key ∧ e.store = c.store ∧ e.payload.kind = .call
 
 /--
 **Authorization safety**.
@@ -656,128 +835,9 @@ layer obtained from Supabase Storage, and responses obtained from external API d
 sequence). The principal of a request with no JWT or one that fails verification is anonymous. One trigger of a
 scheduled job is also an element of the sequence (`r.job = some i`: instead of routing, runs the `i`-th of `app.jobs`
 with the service principal `Authz.Principal.service` that real operation decided from the core settings; the HTTP entry
-never builds elements of this form), and the theorem states the same for triggers), the following nine properties hold
-for the result `trace app store requests` of processing the request sequence in order.
-
-**(1) Legitimate permissions** — every record `i` of a DB operation issued during processing (read, insert, update,
-delete; a list is included as one read per returned row (the page), and granting permissions as an update of the columns that
-represent permissions) satisfies, for the request `r` that caused it:
-
-- `i.principal = r.principal` — the principal used for the decision is that request's authenticated principal (the
-  handler did not choose or substitute the principal).
-- `i.generated = r.generated` — the server-generated values used for the decision (the current time and unique ID that
-  policies reference as `context.now` / `context.id`) are the ones nyxis decided for that request (the handler did not
-  forge the time or the ID).
-- `Authorized app.schema app.policies i` — the operation is within the legitimate permissions. That is, the schema
-  declares an effect (`Schema.effectOf`) for the action `i.action` that decided the operation (the action the handler
-  called; for a cascading delete, the action declared in the approved schema — (5)), the issued operation `i.op` is
-  within the scope of that effect (`Operation.withinEffect`: the kind and table match, for updates the changed columns
-  fall within the declared columns, and for a list effect it is a read of a row of that table), and Cedar's policies
-  decided permit (`isPermitted` = cedar-spec's `isAuthorized`) on the decision materials nyxis assembled from the DB
-  state `i.store` at that time and the principal, server-generated values, action, and operation (`judgementRequest` /
-  `judgementEntities`: the principal from the JWT, the resource from the DB's current row, and the proposed values and
-  the server-generated values declared in the approved schema in the context). The entities of the decision materials
-  are the rows of the DB's current state that conform to the schema and the schema's actions (in tables for which the
-  approved schema declares columns pointing to parents, the values of those columns become ancestors of the row's entity
-  — decision materials for `in` in policies). The authorization layer's actual decision (`permits`) is made only on the
-  entities among them reachable from the request (`materials`), but that decision agrees with the decision on the whole
-  decision materials (`permits_authorized`, cedar-lean's slicing theorem), so this theorem is stated with the decision
-  on the whole. For a list, the target of the issued read is that row, so for each row it means "the action was
-  permitted to that principal for that row".
-
-**(2) Coherence** — `Coherent`: the final DB state equals the result of applying the recorded operations in order to the
-initial state `store` with `Store.apply`, and each record's `i.store` is the state just before that operation. That is,
-only operations judged legitimate in (1) change the DB state, and each decision was made on the actual state at that
-time (for a cascading delete, the state without the rows already deleted). Note that the following are not claims of
-(2) but hold by definition (`Authz.stepOp` / `externalStep`): an operation that violates a uniqueness or referential
-integrity constraint declared in the approved schema is not issued even if permitted, becomes `Outcome.conflict`, and
-the state does not change. External effects (6) issue no DB operations, so by (2) they do not change the state.
-
-**(3) Where rows come from** — for each call `c` made by the handler of each request `r` while processing the request
-sequence (`traceCalls`: the action called `c.action`, the primary key passed `c.key`, the list query `c.query`, the DB
-state at decision time `c.store`, and the result passed to the continuation `c.outcome`), for each (primary key, row)
-pair `kv` that the result passed to the handler (`Call.entries` = `Outcome.entries`: for a successful read, the call's
-primary key `c.key` and that row; for a list, each returned pair; otherwise none), there is a record `i` issued in the
-same request `r`, `i` is within the legitimate permissions as in (1) (with the principal and server-generated values of
-that request), `i.action = c.action` (that call's action), `i.op` is a read of that primary key `kv.1`
-(`.read table kv.1`), and row `kv.2` is the row with primary key `kv.1` in the DB state `i.store` just before that read.
-That is, the rows passed to the handler (and hence to the HTTP response) are only the current rows pointed to by
-permitted reads, with the primary key also being that read's (it cannot be combined with another row's primary key), and
-each row a list returns is restricted to a row for which the action is permitted to that principal. There is no path by
-which other rows referenced internally for decisions reach the handler.
-
-**(4) List counts and pages** — if the result of call `c` is a list `Outcome.list rows total` (`ListResult`), then the
-effect of `c.action` is a list (target table `table`), and for the candidates `permittedRows` (the rows of `table` in
-the state at decision time `c.store` that match the filters (column equality and ordering) of the query `c.query` and
-whose read is permitted to that principal for that action), the count `total` is the number of candidates, the returned
-rows `rows` are the candidates sorted by the query's sort and paged (position and limit) (`ListQuery.select`), and each
-candidate row is permitted to that principal for that action on the whole decision materials. That is, filtering happens
-before the decision (without changing permits), the limit and position are applied to the permitted rows (the page is
-never short by the number of rejected rows), and the count counts only permitted rows.
-
-**(5) Where the deciding action comes from** — each issued record `i` has a call `c` by the handler of the request `r`
-that caused it (`traceCalls`), and `Authz.ActionOrigin`: either `i.action = c.action` (the action the handler called),
-or there is a declaration `ref` among the approved schema's referential integrity declarations (`cascade` of
-`@references`) with action `i.action`, and `i.op` is a delete of a row of that declaration's table `ref.table`. That is,
-the only operations decided by an action the handler did not call are cascading deletes declared in the approved schema
-(deletes of referencing rows that go away along with the delete of a referenced row), and they are, as in (1), permitted
-on the state at that time for that declared action (which has that table's delete effect). If there is no constraint
-violation (a conflict; this is decided first) and even one row removed by the cascade is not permitted, the delete call
-that caused the cascade is rejected (`Outcome.denied`) and that call issues nothing (by the definitions of
-`Authz.stepOp` / `cascadeRun`; what the other calls of the same request issued and the rest of the handler are
-unaffected).
-
-**(6) External effect records** — every external effect `e` recorded during processing (issuing a signed upload /
-download URL for an attachment, sending mail, an external API call; `trace.external`) satisfies, for the request `r`
-that caused it, `e.principal = r.principal` and `e.generated = r.generated` (the principal and generated values are that
-request's), and `ExternalAuthorized app.schema app.policies e`: the schema declares an effect `effect` for target table
-`e.table` for the action `e.action` the handler called, Cedar's policies decided permit on that effect's decision
-materials (`Operation.ofEffect effect e.key e.values`: the same principal, resource = the DB's current row, and context
-as a read of the target row `e.table::"e.key"`; for a `call` that takes `context.values`, the values `e.values` the
-handler proposed are placed in `context.values`), and the content to issue or send, `e.payload`, was decided by nyxis
-from that effect's declaration, the state at that time, and the generated values (and the proposed values)
-(`Authz.payloadOf`; determined only for external effect declarations: for `upload` / `download`, the object path
-`table/<primary key>/<name>` — the name is the request's unique ID for uploads and, for downloads, the current value of
-the column the approved schema names with `@attachment("column")`; for
-`mail T(recipient column; subject column, body column…)`, the recipient, subject, and body are the values of that row's
-declared columns; for `call …`, the destination, method, URL, and body — as in (8)). That is, issuing signed URLs,
-sending mail, and external API calls happen only for rows the policies permitted, and the handler cannot choose their
-targets (row, path, bucket, recipient, content, destination, URL, headers). External effects issue no DB operations (by
-the definition of `Authz.externalStep`) and do not change the state ((2)).
-
-**(7) Where signed URLs come from** — if the result of call `c` is a signed URL `Outcome.signed url`, there is an
-external effect `e` recorded in the same request `r`, `e` is authorized as in (6), and `e.action = c.action`,
-`e.key = c.key`, `e.store = c.store` (that call's action and primary key, and the state at decision time). That is, the
-signed URLs passed to the handler (and hence to the HTTP response) are only those from issuances permitted for that
-call. The URL's content (the string Storage returned) is not part of this theorem's claims (`r.externals` is arbitrary).
-The actual URL contains the issued object's path (the object of `e.payload`), so a download permit shows the handler the current value of
-the attachment column (the object name) — that is exactly the scope the `download` effect declares (reaching the
-attachment of a permitted row), and the record of (6) states the same path.
-
-**(8) Where call contents come from** — if the content of a recorded external effect `e` is a call
-`Payload.call destination method url body mode` (`Authz.CallRecorded app.schema e`), then the schema declares, for
-target table `e.table` for the action `e.action` the handler called, a `call` effect with that destination
-`destination`, method `method`, and execution timing `mode` (for `sync`, the response type; for `async`, no response),
-together with how the destination is determined `target` (a fixed path, or the row's URL column), the body columns
-`columns`, and whether it takes proposed values `proposes`; the destination `destination` is a destination `decl` the
-schema declares with `@external` (a base URL and an authentication method; the authentication header's value is a core
-setting and is not in the record); the target row `row` is in the state at decision time `e.store`; and nyxis decided
-`url` from the destination's declaration and the fixed path (`{key}` is the primary key) or the value of the row's URL
-column (`Nyxis.Db.callUrl`), and `body` from the names and values of the row's declared columns `columns` and, if
-`proposes`, the proposed values `e.values` that passed the decision of (6) (`Authz.callBodyOf`; no body for `GET` /
-`DELETE`). That is, the only handler values that enter the destination, method, URL, and body are the proposed values,
-and they have passed the policy decision (`context.values`). For an `async` call, the connection layer writes this very
-record to the outbox and sends it after the COMMIT (with no re-decision at send time — the record is permitted as in
-(6)).
-
-**(9) Where response values come from** — if the result of call `c` is an external API response `Outcome.called value` /
-`Outcome.calledError status body` (`c.outcome.isCalled`), there is an external effect `e` recorded in the same request
-`r`, `e` is authorized as in (6), `e.action = c.action`, `e.key = c.key`, `e.store = c.store` (that call's action and
-primary key, and the state at decision time), and its content is a call (`e.payload.kind = .call`; determined, as in
-(8), from the approved schema's declarations, the target row, and the proposed values). The response value itself is
-arbitrary (it comes from `r.externals`) and is not part of this theorem's claims. The response value does not change the
-operations, records, or state that call issues (`Authz.step_external_indep`), and the only path into the DB is the
-`values` the handler proposes in another action, which pass the decision of (1).
+never builds elements of this form), and the theorem states the same for triggers), the nine properties (1)–(9) of
+`AuthorizationSafety app store requests` hold for the result `trace app store requests` of processing the request
+sequence in order (each property is one field of that structure, stated next to its plain-language reading).
 
 Therefore, no DB operation (read, modify, delete, grant) or external effect (issuing signed URLs for attachments,
 sending mail, external API calls) beyond the legitimate permissions of the authenticated principal occurs. For
@@ -793,30 +853,21 @@ clock, the correctness of response values, and whether `async` delivery succeeds
 (the theorem holds for arbitrary values).
 -/
 theorem authorization_safety (app : App) (store : Store) (requests : List AuthenticatedRequest) :
-    (∀ r i, (r, i) ∈ (trace app store requests).issued →
-      i.principal = r.principal ∧ i.generated = r.generated ∧ Authorized app.schema app.policies i)
-    ∧ Coherent store ((trace app store requests).issued.map Prod.snd) (trace app store requests).store
-    ∧ (∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, ∀ kv ∈ c.entries,
-        ∃ i, (r, i) ∈ (trace app store requests).issued ∧
-          i.principal = r.principal ∧ i.generated = r.generated ∧ Authorized app.schema app.policies i ∧
-          i.action = c.action ∧ ∃ table, i.op = .read table kv.1 ∧ i.store.find? table kv.1 = some kv.2)
-    ∧ (∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, ∀ rows total, c.outcome = .list rows total →
-        ListResult app.schema app.policies r.principal r.generated c rows total)
-    ∧ (∀ r i, (r, i) ∈ (trace app store requests).issued →
-        ∃ cs, (r, cs) ∈ traceCalls app store requests ∧ ∃ c ∈ cs, ActionOrigin app.schema c.action i)
-    ∧ (∀ r e, (r, e) ∈ (trace app store requests).external →
-        e.principal = r.principal ∧ e.generated = r.generated ∧ ExternalAuthorized app.schema app.policies e)
-    ∧ (∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, ∀ url, c.outcome = .signed url →
-        ∃ e, (r, e) ∈ (trace app store requests).external ∧
-          e.principal = r.principal ∧ e.generated = r.generated ∧ ExternalAuthorized app.schema app.policies e ∧
-          e.action = c.action ∧ e.key = c.key ∧ e.store = c.store)
-    ∧ (∀ r e, (r, e) ∈ (trace app store requests).external → CallRecorded app.schema e)
-    ∧ (∀ r cs, (r, cs) ∈ traceCalls app store requests → ∀ c ∈ cs, c.outcome.isCalled = true →
-        ∃ e, (r, e) ∈ (trace app store requests).external ∧
-          e.principal = r.principal ∧ e.generated = r.generated ∧ ExternalAuthorized app.schema app.policies e ∧
-          e.action = c.action ∧ e.key = c.key ∧ e.store = c.store ∧ e.payload.kind = .call) :=
-  ⟨trace_authorized app store requests, trace_coherent app store requests, trace_entries app store requests,
-    trace_list app store requests, trace_origin app store requests, trace_external app store requests,
-    trace_signed app store requests, trace_call app store requests, trace_called app store requests⟩
+    AuthorizationSafety app store requests where
+  authorized := trace_authorized app store requests
+  coherent := trace_coherent app store requests
+  entries := fun r cs h c hc kv hkv =>
+    let ⟨i, hi, hp, hg, hauth, rest⟩ := trace_entries app store requests r cs h c hc kv hkv
+    ⟨i, hi, ⟨hp, hg, hauth⟩, rest⟩
+  list := trace_list app store requests
+  origin := trace_origin app store requests
+  external := trace_external app store requests
+  signed := fun r cs h c hc url ho =>
+    let ⟨e, he, hp, hg, hauth, rest⟩ := trace_signed app store requests r cs h c hc url ho
+    ⟨e, he, ⟨hp, hg, hauth⟩, rest⟩
+  call := trace_call app store requests
+  called := fun r cs h c hc ho =>
+    let ⟨e, he, hp, hg, hauth, rest⟩ := trace_called app store requests r cs h c hc ho
+    ⟨e, he, ⟨hp, hg, hauth⟩, rest⟩
 
 end Nyxis.Runtime

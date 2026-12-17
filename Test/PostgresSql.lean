@@ -28,6 +28,17 @@ private def params (result : Except String Command) := result.toOption.map (·.p
   "\"sent_at\" timestamptz)")
 #guard (outbox.map (·.1.sql))[1]? == some
   "CREATE INDEX \"_nyxis_outbox_pending_idx\" ON \"public\".\"_nyxis_outbox\" (\"next_at\") WHERE \"state\" = 'pending'"
+-- The reserved table `_nyxis_received` (processed notifications): a source-of-truth table cannot use this name; one
+-- row per (service, notification ID), recorded with ON CONFLICT DO NOTHING so a duplicate inserts nothing.
+#guard (createTable { Test.Fixture.schema with tables := [(⟨"_nyxis_received", []⟩, ["x"])] } ⟨"_nyxis_received", []⟩).toOption.isNone
+#guard (operation { Test.Fixture.schema with tables := [(⟨"_nyxis_received", []⟩, ["x"])] } (.read ⟨"_nyxis_received", []⟩ "k")).toOption.isNone
+#guard received.map (·.2) == ["CREATE TABLE"]
+#guard (received.map (·.1.sql))[0]? == some ("CREATE TABLE \"public\".\"_nyxis_received\" (" ++
+  "\"service\" text COLLATE \"C\" NOT NULL, \"event_id\" text COLLATE \"C\" NOT NULL, " ++
+  "\"received_at\" timestamptz NOT NULL, PRIMARY KEY (\"service\", \"event_id\"))")
+#guard (recordReceived "Billing" "evt_1").sql == "INSERT INTO \"public\".\"_nyxis_received\" " ++
+  "(\"service\", \"event_id\", \"received_at\") VALUES ($1, $2, now()) ON CONFLICT (\"service\", \"event_id\") DO NOTHING"
+#guard (recordReceived "Billing" "evt_1").parameters == #["Billing", "evt_1"]
 #guard sql (selectTable Test.Fixture.schema user) ==
   some "SELECT \"_nyxis_id\", \"admin\" FROM \"public\".\"User\""
 #guard sql (operation Test.Fixture.schema (.read user "u")) ==
@@ -160,3 +171,13 @@ private def c35 : Nyxis.Authz.Schema :=
 #guard !(createTable { c35 with constraints := { references := [⟨doc, "nope", org, .restrict⟩] } } doc).isOk
 #guard !(foreignKeys { c35 with constraints := { references := [⟨doc, "org", ⟨"Missing", []⟩, .restrict⟩] } }).isOk
 #guard !(foreignKeys { c35 with constraints := { references := [⟨doc, "nope", org, .restrict⟩] } }).isOk
+
+-- Quoting of identifiers: every `"` of the name is written twice (the same text as replacing `"` by `""`), and the
+-- quoted-identifier rule reads it back as the name.
+#guard quoted "a\"b" == "\"a\"\"b\""
+#guard ["", "plain", "\"", "\"\"", "a\"b\"\"c", "\"x", "x\"", "é\"ß→"].all fun s =>
+  quoted s == "\"" ++ s.replace "\"" "\"\"" ++ "\"" &&
+    readQuoted ((quoted s).toList.drop 1 ++ " t".toList) == some (s.toList, " t".toList)
+#guard readQuoted "a\"\"b".toList == none
+#guard sql (createTable { Test.Fixture.schema with tables := [(⟨"U", []⟩, ["a\"b"])] } ⟨"U", []⟩) ==
+  some "CREATE TABLE \"public\".\"U\" (\"_nyxis_id\" text COLLATE \"C\" PRIMARY KEY, \"a\"\"b\" jsonb)"

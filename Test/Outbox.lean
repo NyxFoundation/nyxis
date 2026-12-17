@@ -7,8 +7,9 @@ import Nyxis.Internal.PostgresValue
 /-!
 # Test.Outbox — real-DB integration checks for the outbox and internal loop of `async` external API calls
 
-A core-only test schema (a string, not an app file) declares two `@external` destinations — `Notify` (a base URL and
-`bearer NYXIS_EXT_NOTIFY`) and `Hook` (no `base`, no authentication; `url: column`) — and actions with `async` `call`s,
+A core-only test schema (a string, not an app file) declares two `@external` destinations — `Notify` (a base URL,
+`bearer NYXIS_EXT_NOTIFY`, `body: form` and `idempotency: Idempotency-Key`) and `Hook` (no `base`, no authentication;
+`url: column`; JSON bodies and no idempotency header) — and actions with `async` `call`s,
 and runs in three modes against real PostgreSQL (local Supabase) and the HTTPS mock API started by
 `scripts/check-outbox.py`:
 
@@ -25,7 +26,10 @@ and runs in three modes against real PostgreSQL (local Supabase) and the HTTPS m
   starts two processes at once against the same DB and checks, from the mock API's records, that each row is sent
   exactly once, that a switch from 5xx to 2xx is resent and becomes `sent` (with resend intervals of at least the
   exponential backoff), that 4xx immediately becomes `failed`, and that exceeding the maximum number of attempts (a row
-  that always gets 5xx, and a `url: column` row pointing at a closed port = transport failures) becomes `failed`. Since
+  that always gets 5xx, and a `url: column` row pointing at a closed port = transport failures) becomes `failed`. It
+  also checks that the `body: form` destination receives the stored body as `application/x-www-form-urlencoded` and
+  that its idempotency header carries the outbox row's primary key: the same value on every retry of a row, and
+  different values for different rows (including the two rows of one request). Since
   the response body is discarded, it also checks that the outcome follows the status code: a 2xx whose body is not UTF-8
   or is over the limit becomes `sent`, and a 4xx whose body is not UTF-8 becomes `failed`. The transition `Outbox.settle`
   itself is checked at build time by the `#guard`s below.
@@ -66,7 +70,7 @@ private def small : Outbox.Config := { intervalSeconds := 1, maxAttempts := 3, b
 def schemaText (base : String) : String :=
   "entity User = { \"admin\": Bool };\n" ++
   "entity Anonymous;\n" ++
-  "@external(\"base: " ++ base ++ "/notify; auth: bearer NYXIS_EXT_NOTIFY\")\n" ++
+  "@external(\"base: " ++ base ++ "/notify; auth: bearer NYXIS_EXT_NOTIFY; body: form; idempotency: Idempotency-Key\")\n" ++
   "entity Notify;\n" ++
   "@external(\"auth: none\")\n" ++
   "entity Hook;\n" ++
@@ -163,7 +167,7 @@ def Context.attempt (ctx : Context) (p : Principal) (method : Std.Http.Method) (
   let n ← ctx.requests.modifyGet fun n => (n + 1, n + 1)
   let generated : Generated := { now := ⟨1700000000000⟩, id := s!"req-{n}" }
   try
-    let response ← PostgresRun.handleStaged ctx.conninfo ctx.app ctx.shape ctx.external
+    let response ← PostgresRun.handleStaged PostgresRun.ungated ctx.conninfo ctx.app ctx.shape ctx.external
       ⟨p, generated, { method, path, body }, [], none⟩
     pure (.ok response)
   catch e => pure (.error (toString e))

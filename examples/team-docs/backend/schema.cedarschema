@@ -59,6 +59,18 @@
 // (`announceDocUpdate`) has no response; it is written to nyxis's reserved table `_nyxis_outbox` in the same
 // transaction, and nyxis's internal loop sends it after COMMIT. Both destinations of this sample are a local mock API
 // (started by `scripts/check-team-docs.py` at https://localhost:18118), not production URLs.
+// - Plans: an org is on the plan `free` or `pro` (column `plan` of `Org`; `@default("free")` is the value a migration
+// writes into org rows that existed before the column). Calling the summarizer API (`summarizeDoc`) is permitted only
+// for documents of an org on `pro`. `Billing` is an external billing service: a named destination that is called and
+// that also sends notifications. An owner applies for `pro` with `checkoutPlan`, a `sync` call whose body is sent as a
+// form (`body: form`) with an idempotency key nyxis determines in the header `Idempotency-Key`; applying does not
+// change the plan. The plan changes only when the service's notification arrives at `/hooks/billing`
+// (`receive: …; signature: …; event: …`): nyxis verifies the signature of the raw body with the secret in
+// `NYXIS_RECV_BILLING` before any handler runs, records the notification ID so that a notification is applied at most
+// once, and the principal of a verified notification is `Billing` (it does not come from a JWT, and no other request
+// has this principal). `setPlan` lists only `Billing` as principal, so no user — not even an owner — can write the
+// column. Notifications are applied in the order they arrive; nyxis does not order them. The service is a local mock
+// (the integration test signs and sends its notifications), not a real billing service.
 //
 // Developers read and approve this document and policies.cedar.
 
@@ -70,13 +82,17 @@ entity User in [Team, Org] = {
 };
 
 // An org. owner is held as a set of users (who can change memberships and delete the org); editor and viewer are each
-// held as one team (Team) (team membership is Membership rows). Org names are unique.
+// held as one team (Team) (team membership is Membership rows). Org names are unique. plan is the org's plan, "free" or
+// "pro": "free" at creation, changed only by the billing service's notifications (setPlan); a migration writes "free"
+// into org rows that existed before this column.
 @unique("name")
 entity Org = {
   "name": String,
   "owners": Set<User>,
   "editors": Team,
-  "viewers": Team
+  "viewers": Team,
+  @default("free")
+  "plan": String
 };
 
 // A role team of an org. The role is unique within the org (one editor team and one viewer team per org). Deleting the
@@ -162,6 +178,14 @@ entity Summarizer;
 @external("base: https://localhost:18118/audit; auth: bearer NYXIS_EXT_AUDIT")
 entity Audit;
 
+// The external billing service (a kind reserved by nyxis; not a table): a destination and a sender of notifications. A
+// local mock (the integration test). Calls to it carry the key in NYXIS_EXT_BILLING, a form body and an idempotency
+// key in the header Idempotency-Key. Its notifications arrive at POST /hooks/billing signed with the secret in
+// NYXIS_RECV_BILLING (scheme stripe-v1); the notification ID is the top-level key id of the JSON body. A verified
+// notification's principal is Billing.
+@external("base: https://localhost:18118/billing; auth: bearer NYXIS_EXT_BILLING; body: form; idempotency: Idempotency-Key; receive: /hooks/billing; signature: stripe-v1 NYXIS_RECV_BILLING; event: body id")
+entity Billing;
+
 // Registers a user (creates one's own User row).
 @effect("insert User")
 action "registerUser" appliesTo {
@@ -185,13 +209,13 @@ action "deleteUser" appliesTo {
   resource: [User]
 };
 
-// Creates an org. The creator becomes its only owner, and the editor and viewer teams point at teams that do not exist
-// yet (created next by createTeam).
+// Creates an org. The creator becomes its only owner, the editor and viewer teams point at teams that do not exist yet
+// (created next by createTeam), and the plan is "free".
 @effect("insert Org")
 action "createOrg" appliesTo {
   principal: [User],
   resource: [Org],
-  context: { "values": { "name": String, "owners": Set<User>, "editors": Team, "viewers": Team } }
+  context: { "values": { "name": String, "owners": Set<User>, "editors": Team, "viewers": Team, "plan": String } }
 };
 
 // Reads an org. Only owners and users who belong to one of its teams.
@@ -222,6 +246,25 @@ action "setOwners" appliesTo {
   principal: [User],
   resource: [Org],
   context: { "values": { "owners"?: Set<User> } }
+};
+
+// Applies for the plan "pro" at the billing service (an external effect; sync). Owners only, and only while the org is
+// on "free". When permitted, nyxis sends the org's name as a form body to Billing's POST /v1/checkouts/<org primary
+// key> with an idempotency key it determines, decodes the response into { id: String, url?: String } (a null url is an
+// absent url) and passes it to the handler (5-second deadline). Applying does not change the plan.
+@effect("call Billing POST /v1/checkouts/{key} Org(name) sync 5s -> { id: String, url?: String }")
+action "checkoutPlan" appliesTo {
+  principal: [User],
+  resource: [Org]
+};
+
+// Sets the org's plan. The billing service only (the principal of a notification whose signature nyxis verified); the
+// value can only be "free" or "pro". No user is a principal of this action.
+@effect("update Org(plan)")
+action "setPlan" appliesTo {
+  principal: [Billing],
+  resource: [Org],
+  context: { "values": { "plan"?: String } }
 };
 
 // Creates a role team of an org. Owners of the org only. Limited to the team the org references as the team of that
@@ -305,7 +348,7 @@ action "editDoc" appliesTo {
 };
 
 // Asks the external summarizer API for a document summary (an external effect; sync). Only owners of the org and users
-// in the editor team. When permitted, nyxis sends the document's title and body to Summarizer's POST
+// in the editor team, and only while the org is on the plan "pro". When permitted, nyxis sends the document's title and body to Summarizer's POST
 // /v1/summaries/<document primary key>, decodes the response into { summary: String } and passes it to the handler
 // (5-second deadline). The response is not written to the DB; the handler records it separately through recordSummary,
 // which passes its own decision.

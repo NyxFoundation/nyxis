@@ -19,6 +19,9 @@ result to an HTTP response.
 | `GET    /orgs`                | `listOrgs`     | none                                                | 200 and `{rows,total}` |
 | `GET    /orgs/{id}`           | `readOrg`      | none                                                | 200 and the row |
 | `PUT    /orgs/{id}/owners`    | `setOwners`    | `owners` (array of user IDs)                        | 204             |
+| `POST   /orgs/{id}/checkout`  | `checkoutPlan` (sync external API call to the billing service) | none. Applies for the plan `pro`; the plan itself does not change | 200 and `{checkout}` (424 if the billing service answers non-2xx) |
+| `PUT    /orgs/{id}/plan`      | `setPlan`      | `plan`. The policy permits this action to the billing service only, so every user gets 403 | 204 |
+| `POST   /hooks/billing`       | `setPlan`      | the billing service's notification `{id, type, org}` (reached only with a signature nyxis verified; the principal is `Billing`) | 200 |
 | `POST   /orgs/{id}/members`   | `addMember`    | `user` (user ID), `role` (`editor` or `viewer`)     | 201 and `{id}`  |
 | `GET    /orgs/{id}/members`   | `listMembers`  | none (only membership rows of org `{id}`)           | 200 and `{rows,total}` |
 | `DELETE /memberships/{id}`    | `removeMember` | none                                                | 204             |
@@ -60,7 +63,7 @@ from that row's columns. Denied sends do not happen, and the notification stays 
 those the policy permits at that time. `POST /notifications/{id}/send` is the entry point through which an owner /
 editor triggers the same send by hand.
 
-External API calls: the destinations (`Summarizer` / `Audit`; base URL and authentication scheme) and the calls (method,
+External API calls: the destinations (`Summarizer` / `Audit` / `Billing`; base URL and authentication scheme) and the calls (method,
 path, columns carried in the body, timing and response type) are declared by `@external` / `@effect("call …")` in the
 approved source; the handler cannot build the URL, headers or body, and only calls an action. `POST /docs/{id}/summary`
 calls `summarizeDoc` (`sync`): if permitted, nyxis sends the document's title and body to the summarizer API and passes
@@ -72,6 +75,19 @@ not change any decision, and this proposal is its only path into the DB. When th
 `PATCH /docs/{id}` calls `announceDocUpdate` (`async`) after `editDoc`: if permitted, nyxis writes the document's title
 and update time to the reservation table `_nyxis_outbox` in the request's own transaction, and after COMMIT the internal
 loop sends it to the audit log API (the handler receives `ok none`; there is no response).
+
+Plans: an org is on the plan `free` or `pro` (column `plan`; `free` at creation), and the policy permits `summarizeDoc`
+only for documents of an org on `pro`. `POST /orgs/{id}/checkout` calls `checkoutPlan` (`sync`): if permitted (an owner,
+while the org is on `free`), nyxis sends the org's name to the billing service as a form body with an idempotency key it
+determines, and passes the handler the response decoded into `{ id: String, url?: String }`. Applying changes nothing in
+the DB. The plan changes when the billing service's notification arrives at `POST /hooks/billing`, the receive path the
+approved source declares for `Billing`: nyxis verifies the signature of the raw body before this handler runs (a request
+without a valid signature gets a fixed response and never reaches it), skips a notification whose ID it has already
+recorded, and passes the handler the principal `Billing`. The handler reads the body as a value like any request body —
+it sees neither the signature nor the secret — and proposes `pro` for the type `plan.activated` and `free` for
+`plan.canceled` through `setPlan`; other types are answered 200 without calling an action. `PUT /orgs/{id}/plan` calls
+the same `setPlan` for an ordinary request: its principal is a user or anonymous, never `Billing`, so the policy denies
+it (403) whoever asks, an owner included.
 
 Membership rows: membership in an org is represented by `Membership` rows (user, team, org), and a user entity has the
 team and org of its membership rows as parents (`@memberships`). The handler that creates an org inserts the org row
@@ -263,7 +279,8 @@ def deleteUser (id : Key) : Principal → Generated → Http.Request → Handler
 
 /-! ## Orgs -/
 
-/-- `POST /orgs` — creates an org. The primary key is an ID issued by nyxis; owner is the principal only. Then creates
+/-- `POST /orgs` — creates an org. The primary key is an ID issued by nyxis; owner is the principal only; the plan is
+    `free`. Then creates
     the editor and viewer teams (`{id}/editors` / `{id}/viewers`) (each passes the authorization layer's decision). -/
 def createOrg : Principal → Generated → Http.Request → Handler Http.Response := fun principal generated req => do
   let parsed : Except String Row := do
@@ -273,7 +290,8 @@ def createOrg : Principal → Generated → Http.Request → Handler Http.Respon
       [ ("name", some (str name))
       , ("owners", some (userSetField.userSet [principal.uid.eid]))
       , ("editors", some (uidCell ⟨teamT, teamKey generated.id "editor"⟩))
-      , ("viewers", some (uidCell ⟨teamT, teamKey generated.id "viewer"⟩)) ])
+      , ("viewers", some (uidCell ⟨teamT, teamKey generated.id "viewer"⟩))
+      , ("plan", some (str "free")) ])
   match parsed with
   | .error e => pure (badRequest e)
   | .ok row =>
@@ -334,6 +352,70 @@ def listMembers (id : Key) : Principal → Generated → Http.Request → Handle
 /-- `DELETE /memberships/{id}` — deletes a membership row (the member themselves or an owner of the org). -/
 def removeMember (id : Key) : Principal → Generated → Http.Request → Handler Http.Response := fun _ _ _ =>
   noContent <$> Handler.callAction (act "removeMember") id
+
+/-! ## Plans (applying at the billing service with a `sync` call; the service's notification changes the plan) -/
+
+/-- The checkout from the billing service's response (the value decoded into the declared type
+    `{ id: String, url?: String }`) as the JSON answered to the client: `{"checkout": id}`, with `url` if present. -/
+def checkoutOf : Value → Option Json
+  | .record r =>
+    match r.find? "id" with
+    | some (.prim (.string id)) =>
+      let url := match r.find? "url" with
+        | some (.prim (.string u)) => [("url", Json.str u)]
+        | _ => []
+      some (Json.mkObj (("checkout", Json.str id) :: url))
+    | _ => none
+  | _ => none
+
+/-- `POST /orgs/{id}/checkout` — applies for the plan `pro` at the billing service (`checkoutPlan`, an external effect).
+    The approved source decides what is sent, where and in which format; the plan does not change here. If the billing
+    service returns non-2xx, 424 with the status code. -/
+def checkoutPlan (id : Key) : Principal → Generated → Http.Request → Handler Http.Response := fun _ _ _ => do
+  let called ← Handler.callAction (act "checkoutPlan") id
+  match called with
+  | .called value =>
+    match checkoutOf value with
+    | some json => pure (jsonResponse .ok json)
+    | none => pure { status := .badGateway, body := "billing response unusable" }
+  | .calledError status _ =>
+    pure (jsonResponse .failedDependency (Json.mkObj [("error", Json.str "billing"), ("status", Json.num status)]))
+  | o => pure ((failure o).getD { status := .notFound, body := "not found" })
+
+/-- `PUT /orgs/{id}/plan` — proposes a plan through `setPlan`. The policy permits that action to the billing service
+    only, and the principal of this request is a user or anonymous, so the answer is 403. -/
+def setPlan (id : Key) : Principal → Generated → Http.Request → Handler Http.Response := fun _ _ req => do
+  let parsed : Except String Row := do
+    let json ← parseObject req.body
+    let some plan ← stringField json "plan" | throw "plan expected"
+    pure (rowOf [("plan", some (str plan))])
+  match parsed with
+  | .error e => pure (badRequest e)
+  | .ok changes => noContent <$> Handler.callAction (act "setPlan") id changes
+
+/-- The plan a notification type of the billing service stands for. `none` for types this app does not act on. -/
+def planOfNotification : String → Option String
+  | "plan.activated" => some "pro"
+  | "plan.canceled" => some "free"
+  | _ => none
+
+/-- `POST /hooks/billing` — the billing service's notification `{id, type, org}`. nyxis has verified the signature and
+    skipped duplicates before this runs, and the principal is `Billing`. Proposes the plan the type stands for through
+    `setPlan` (200 when applied); a type this app does not act on is answered 200 without calling an action. -/
+def billingNotification : Principal → Generated → Http.Request → Handler Http.Response := fun _ _ req => do
+  let parsed : Except String (String × String) := do
+    let json ← parseObject req.body
+    let some type ← stringField json "type" | throw "type expected"
+    let some org ← stringField json "org" | throw "org expected"
+    pure (type, org)
+  match parsed with
+  | .error e => pure (badRequest e)
+  | .ok (type, org) =>
+    match planOfNotification type with
+    | none => pure { status := .ok, body := "ignored" }
+    | some plan =>
+      let outcome ← Handler.callAction (act "setPlan") org (rowOf [("plan", some (str plan))])
+      pure ((failure outcome).getD { status := .ok, body := "applied" })
 
 /-! ## Documents -/
 
@@ -587,6 +669,9 @@ def router : Http.Router := fun method path =>
   | .get, ["orgs"] => some listOrgs
   | .get, ["orgs", id] => some (readOrg id)
   | .put, ["orgs", id, "owners"] => some (setOwners id)
+  | .post, ["orgs", id, "checkout"] => some (checkoutPlan id)
+  | .put, ["orgs", id, "plan"] => some (setPlan id)
+  | .post, ["hooks", "billing"] => some billingNotification
   | .post, ["orgs", id, "members"] => some (addMember id)
   | .get, ["orgs", id, "members"] => some (listMembers id)
   | .delete, ["memberships", id] => some (removeMember id)

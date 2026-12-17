@@ -328,6 +328,15 @@
  end Extern
 --- a/LeanPq/extern.c
 +++ b/LeanPq/extern.c
+@@ -12,7 +12,7 @@
+ */
+ 
+ 
+-#define DEBUG 1
++#define DEBUG 0
+ 
+ #define LEAN_PQ_CONNECTION_FAILED_INIT 100
+ 
 @@ -77,13 +77,19 @@
    // Initialize the external class for connections
    initialize_pq_connection_external_class();

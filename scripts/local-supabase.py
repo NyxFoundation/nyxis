@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import shlex
 import signal
@@ -20,6 +21,17 @@ ENV.pop("DOCKER_TLS_VERIFY", None)
 ENV.pop("DOCKER_CERT_PATH", None)
 ENV["DOCKER_CONTEXT"] = "desktop-linux"
 DEADLINE = time.monotonic() + 540
+SUFFIX = r"\.\d+(?:[-+][0-9A-Za-z.+-]+)?"
+# (what is required, version command, the line that carries the version, accepted major/minor).
+# supabase/config.toml is written for Supabase CLI 3.x; the checks and samples use cedar and Node.
+TOOLS = (
+    ("Supabase CLI 3.x", ["supabase", "--version"],
+     re.compile(r"v?(\d+)\.(\d+)" + SUFFIX), lambda major, minor: major == 3),
+    ("cedar CLI 4.13.x", ["cedar", "--version"],
+     re.compile(r"cedar-policy-cli (\d+)\.(\d+)" + SUFFIX), lambda major, minor: (major, minor) == (4, 13)),
+    ("Node 22 or later", ["node", "--version"],
+     re.compile(r"v(\d+)\.(\d+)" + SUFFIX), lambda major, minor: major >= 22),
+)
 
 
 def interrupted(_signal, _frame):
@@ -96,6 +108,31 @@ def run(argv, timeout=30, check=True):
     return proc.returncode, out
 
 
+def tool_version(pattern, raw):
+    """(major, minor) from a version command's output, skipping any other line."""
+    try:
+        lines = raw.decode().splitlines()
+    except UnicodeError:
+        return None
+    for line in lines:
+        match = pattern.fullmatch(line.strip())
+        if match:
+            return int(match.group(1)), int(match.group(2))
+    return None
+
+
+def require_tools():
+    """Stop with a fixed message before any other command runs; tool output is never shown."""
+    for required, argv, pattern, accepted in TOOLS:
+        try:
+            code, raw = run(argv, check=False)
+        except OSError:
+            code, raw = 1, b""
+        version = None if code else tool_version(pattern, raw)
+        if version is None or not accepted(*version):
+            fail(required + " is required.")
+
+
 def status():
     _, raw = run(["supabase", "status", "--output", "json"])
     try:
@@ -118,6 +155,8 @@ def main():
     cloud_execute = len(sys.argv) > 2 and sys.argv[1] == "--exec-cloud"
     if len(sys.argv) != 1 and not (execute or cloud_execute):
         fail("usage: scripts/local-supabase.py [--exec|--exec-cloud COMMAND ARG ...]")
+    if not cloud_execute:
+        require_tools()
     if not execute:
         cloud = cloud_environment()
         if cloud_execute:
@@ -129,9 +168,8 @@ def main():
             os.execvpe(sys.argv[2], sys.argv[2:], child_env)
         if cloud:
             say("cloud settings loaded; use scripts/local-supabase.py --exec-cloud COMMAND for cloud checks. Values withheld; connectivity not yet verified.")
-    for tool in ("docker", "supabase"):
-        if not shutil.which(tool):
-            fail(tool + " is missing from PATH.")
+    if not shutil.which("docker"):
+        fail("docker is missing from PATH.")
     if not (ROOT / "supabase/config.toml").is_file():
         fail("restore the committed supabase/config.toml (this script never runs supabase init).")
     _, raw_context = run(["docker", "context", "inspect", "desktop-linux"])

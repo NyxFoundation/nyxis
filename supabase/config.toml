@@ -1,4 +1,4 @@
-# Local nyxis integration environment; initialized with Supabase CLI 2.90.0.
+# Local nyxis integration environment for Supabase CLI 3.x (tested with 3.4.0; 2.x is not supported).
 # Dedicated ports avoid the existing web project. No application seed or exposed schemas.
 project_id = "nyxis"
 
@@ -17,6 +17,7 @@ port = 55322
 shadow_port = 55320
 health_timeout = "2m"
 major_version = 17
+orioledb_version = ""
 
 [db.pooler]
 enabled = false
@@ -47,7 +48,7 @@ port = 55323
 api_url = "http://127.0.0.1"
 openai_api_key = "env(OPENAI_API_KEY)"
 
-[inbucket]
+[local_smtp]
 enabled = true
 port = 55324
 # Used by the mail-sending integration test (scripts/check-team-docs.py): the team-docs sample running on the host sends
@@ -100,7 +101,7 @@ token_verifications = 30
 web3 = 30
 
 [auth.email]
-enable_signup = true
+enabled = true
 double_confirm_changes = true
 enable_confirmations = false
 secure_password_change = false
@@ -110,13 +111,17 @@ otp_expiry = 3600
 
 # Mail template for the sample frontend's passwordless sign-in. Auth's default magic-link template carries only
 # the link; the frontend also accepts the one-time code, so the local template renders both ({{ .Token }}).
-# The production project needs the same two placeholders in its Magic Link template (custom SMTP required).
+# The local link is spelled out against the API port (token={{ .TokenHash }}, redirect_to={{ .RedirectTo }})
+# so that it never follows jwt_issuer above, i.e. the JWKS TLS relay on 55325, which serves only the public keys
+# (Supabase CLI 3.4.0 builds {{ .ConfirmationURL }} from the API URL; some 2.x releases built it from jwt_issuer).
+# The production project uses {{ .ConfirmationURL }} and {{ .Token }} in its Magic Link template (custom SMTP
+# required).
 [auth.email.template.magic_link]
 subject = "Your sign-in link and code"
 content_path = "./supabase/templates/magic_link.html"
 
 [auth.sms]
-enable_signup = false
+enabled = false
 enable_confirmations = false
 template = "Your code is {{ .Code }}"
 max_frequency = "5s"
@@ -142,9 +147,9 @@ template = "Your code is {{ .Code }}"
 max_frequency = "5s"
 
 # Google OAuth for the sample frontend on local Auth. Values come from the Git-ignored .env
-# (Supabase CLI 2.90 loads ./.env from the working directory). redirect_uri is explicit because the
-# CLI otherwise derives it from jwt_issuer above (https://localhost:55325, the test-only TLS bridge);
-# register this same URI on the Google side.
+# (Supabase CLI 3.4.0 loads ./.env from the working directory). redirect_uri is explicit so that it never
+# follows jwt_issuer above (https://localhost:55325, the test-only TLS bridge); register this same URI on the
+# Google side.
 [auth.external.google]
 enabled = true
 client_id = "env(SUPABASE_AUTH_EXTERNAL_GOOGLE_CLIENT_ID)"
@@ -192,7 +197,6 @@ port = 55327
 backend = "postgres"
 
 [experimental]
-orioledb_version = ""
 s3_host = "env(S3_HOST)"
 s3_region = "env(S3_REGION)"
 s3_access_key = "env(S3_ACCESS_KEY)"

@@ -3,7 +3,7 @@
 [English](README.md) | 日本語
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v0.1.11-orange.svg)](https://github.com/NyxFoundation/nyxis)
+[![Version](https://img.shields.io/badge/version-v0.2.0-orange.svg)](https://github.com/NyxFoundation/nyxis)
 [![Status](https://img.shields.io/badge/status-under%20development-yellow.svg)](ASSUMPTIONS.ja.md)
 [![Lean](https://img.shields.io/badge/Lean-v4.34.1-0052cc.svg?logo=lean&logoColor=white)](lean-toolchain)
 [![Cedar](https://img.shields.io/badge/policies-Cedar-6f42c1.svg)](https://www.cedarpolicy.com/)
@@ -23,16 +23,16 @@ Nyxis は、AI エージェントにコードを書かせて Web アプリケー
 この性質は `lake build` のたびに Lean のカーネルが検査します。認可のレビューと監査は、スキーマとポリシーを読み、証明が通っていることを確かめれば済みます。
 
 > [!NOTE]
-> Nyxis は開発中(v0.1.11)です。保証が届く範囲と、証明の外側で信頼する仮定は [ASSUMPTIONS.ja.md](ASSUMPTIONS.ja.md) に明記しています。本番で使う前に必ず読んでください。
+> Nyxis は開発中(v0.2.0)です。保証が届く範囲と、証明の外側で信頼する仮定は [ASSUMPTIONS.ja.md](ASSUMPTIONS.ja.md) に明記しています。本番で使う前に必ず読んでください。
 
 ## 仕組み
 
 1. **Cedar のスキーマとポリシーを書いて承認する。** スキーマはテーブル定義を兼ね(エンティティ型 = テーブル、属性 = 列)、各アクションには Nyxis が定める効果を 1 つ添えます。
 2. **ハンドラを書く(AI エージェントに書かせる)。** ハンドラは Nyxis の型 `Nyxis.Handler` で書き、持てる効果は認可層へのアクション呼び出しだけです。IO や DB への直接の到達はできません。
-3. **`lake build` を通す。** ビルドと同時に、承認した正本への結び付け、アプリケーションのコードの監査、証明の検査が行われます。
+3. **`lake build` を通す。** ビルドと同時に、承認したスキーマとポリシーへの結び付け、アプリケーションのコードの監査、証明の検査が行われます。
 4. **任意のクライアントから呼ぶ。** クライアントは Supabase Auth の JWT を付けて HTTP で呼びます。フロントエンドは Nyxis の外にある普通の HTTP クライアントです。
 
-スキーマの例(公式サンプルの掲示板より):
+スキーマの例を示します(公式サンプルの掲示板より)。
 
 ```cedar
 entity User = { "admin": Bool };
@@ -42,7 +42,7 @@ entity Post = { "author": User, "title": String, "body": String, "published": Bo
 action "editPost" appliesTo { principal: [User], resource: [Post] };
 ```
 
-ポリシーの例:
+ポリシーの例を示します。
 
 ```cedar
 // 投稿の編集・公開・削除は作者と管理者だけができる。
@@ -54,14 +54,14 @@ permit (
 ) when { resource.author == principal || principal.admin };
 ```
 
-効果の種類は `read`・`list`・`insert`・`update`(列を列挙)・`delete` に加えて、署名付き URL によるファイル保管、メール通知、外部 API 呼び出しなどがあり、いずれも認可層を通って同じ定理の対象になります。主体は JWT から、対象は DB の現在の行から、現在時刻や一意 ID は要求ごとに Nyxis が決めるため、ハンドラはこれらを偽れません。
+効果の種類には `read`・`list`・`insert`・`update`(列を列挙)・`delete` に加えて、署名付き URL によるファイル保管、メール通知、外部 API 呼び出しなどがあり、いずれも認可層を通って同じ定理の対象になります。主体は JWT から、対象は DB の現在の行から、現在時刻や一意 ID は要求ごとに Nyxis が決めるため、ハンドラはこれらを偽れません。
 
 ## 必要なもの
 
-- [elan](https://github.com/leanprover/elan) 経由の Lean 4(版は `lean-toolchain` で固定)
+- [elan](https://github.com/leanprover/elan) 経由の Lean 4(バージョンは `lean-toolchain` で固定)
 - Python 3.12 以降、OpenSSL CLI、C コンパイラ
 - pkg-config と、libpq・libcrypto の開発用ファイル(macOS なら `brew install libpq`。keg-only の libpq は `$(brew --prefix libpq)/lib/pkgconfig` を `PKG_CONFIG_PATH` に加える)
-- 実行時: PostgreSQL(Supabase)、Supabase Auth、`PATH` 上の curl 8.4 以降(JWKS の取得・Storage・メール・外部 API 呼び出しに使う。起動時に版を確かめ、満たさなければ起動しない)
+- 実行時: PostgreSQL(Supabase)、Supabase Auth、`PATH` 上の curl 8.4 以降(JWKS の取得・Storage・メール・外部 API 呼び出しに使う。起動時にバージョンを確かめ、満たさなければ起動しない)
 
 ## ビルド
 
@@ -80,7 +80,7 @@ Nyxis は Lake の `require` で取り込む独立したパッケージです。
 require nyxis from "<clone した Nyxis へのパス>"
 ```
 
-リンク引数は require する側に伝わらないため、ルートの `lakefile.lean` にある `postgresLinkArgs` と `cryptoShimLinkArgs` と同じ定義をアプリケーションの `lakefile.lean` にも置き、`moreLinkArgs := postgresLinkArgs ++ cryptoShimLinkArgs <Nyxis のクローンへのパス>` としてください(Linux では libpq をフルパスでリンクし、lean-libcrypto の `libcrypto_shim.so` の場所を実行ファイルに埋め込むため、ビルドした実行ファイルをそのまま起動できます)。承認する正本は `nyxis_approved` で宣言し、全モジュールを import した最終モジュールの末尾に `nyxis_check_app` を置きます。具体的な形は公式サンプルを参照してください。
+リンク引数は require する側に伝わらないため、ルートの `lakefile.lean` にある `postgresLinkArgs` と `cryptoShimLinkArgs` と同じ定義をアプリケーションの `lakefile.lean` にも置き、`moreLinkArgs := postgresLinkArgs ++ cryptoShimLinkArgs <Nyxis のクローンへのパス>` としてください(Linux では libpq をフルパスでリンクし、lean-libcrypto の `libcrypto_shim.so` の場所を実行ファイルに埋め込むため、ビルドした実行ファイルをそのまま起動できます)。承認するスキーマとポリシーは `nyxis_approved` で宣言し、全モジュールを import した最終モジュールの末尾に `nyxis_check_app` を置きます。具体的な形は公式サンプルを参照してください。
 
 ## 公式サンプル
 
@@ -103,6 +103,7 @@ require nyxis from "<clone した Nyxis へのパス>"
 - [ASSUMPTIONS.ja.md](ASSUMPTIONS.ja.md) — 保証の範囲と、証明の外側で信頼する仮定
 - [docs/proofs.md](docs/proofs.md) — 証明している定理と、それぞれが述べないことの目録
 - [docs/connection.md](docs/connection.md) — 仮定を支える接続コードの作り
+- [docs/operations.md](docs/operations.md) — DB の初期化・移行・バックアップと復元・監視の手順と、それぞれが何に保証されているか(英語)
 - [CONTRIBUTING.md](CONTRIBUTING.md) — PR の取り込みの流れ、DCO の sign-off、CI が検査すること(英語)
 
 ## ライセンス

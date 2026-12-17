@@ -55,20 +55,18 @@ def request(method, path, origin=None, body=b'', extra=()):
         conn.close()
 
 
+STAT_COLUMNS = ('sessions', 'xact_commit', 'xact_rollback',
+                'tup_returned', 'tup_inserted', 'tup_updated', 'tup_deleted')
+
+
 def stats():
     # Observe from postgres, not the isolated database, so observation adds no
     # connections or statements to the target's counters. Closed sessions flush.
-    return tuple(map(int, db.sql("SELECT sessions, xact_commit, xact_rollback, "
-                                "tup_returned, tup_inserted, tup_updated, tup_deleted "
-                                "FROM pg_stat_database WHERE datname = '" + db.DATABASE + "';").split('|')))
+    return tuple(map(int, db.sql("SELECT " + ", ".join(STAT_COLUMNS) +
+                                " FROM pg_stat_database WHERE datname = '" + db.DATABASE + "';").split('|')))
 
 
-def verify():
-    time.sleep(1.2)
-    before = stats()
-    origins = [ALLOWED, SECOND, 'http://localhost:3000', 'http://127.0.0.1:3000.evil',
-               'http://127.0.0.1:3001', 'null', '*', None,
-               ALLOWED + ', ' + SECOND, ALLOWED + '/']
+def preflights(origins):
     for origin in origins:
         for path in ['/posts', '/posts/pub1', '/posts/draft1', '/users/root/admin', '/unknown', '/health']:
             request('OPTIONS', path, origin, b'\xff',
@@ -81,8 +79,30 @@ def verify():
     request('OPTIONS', '/posts', ALLOWED,
             extra=[('Access-Control-Request-Method', 'TRACE'),
                    ('Access-Control-Request-Headers', 'X-Principal')])
-    time.sleep(1.2)
-    assert stats() == before, 'OPTIONS issued a DB connection/transaction/operation'
+
+
+def verify():
+    origins = [ALLOWED, SECOND, 'http://localhost:3000', 'http://127.0.0.1:3000.evil',
+               'http://127.0.0.1:3001', 'null', '*', None,
+               ALLOWED + ', ' + SECOND, ALLOWED + '/']
+    # pg_stat_database also counts PostgreSQL's own autovacuum worker, which visits every
+    # database once per autovacuum_naptime with no client session (it moves xact_commit and
+    # tup_returned). A window that overlaps such a visit proves nothing, so it is repeated.
+    # The check passes only on a window in which every preflight was sent and no counter
+    # moved at all; a new session is never background work and fails at once.
+    for attempt in range(3):
+        time.sleep(1.2)
+        before = stats()
+        preflights(origins)
+        time.sleep(1.2)
+        moved = {name: b - a for name, a, b in zip(STAT_COLUMNS, before, stats()) if a != b}
+        if not moved:
+            break
+        assert 'sessions' not in moved, f'OPTIONS issued a DB connection: {moved}'
+        print(f'check-cors: counters moved without a session during preflight window {attempt + 1}: {moved}; '
+              'repeating the window', flush=True)
+    else:
+        raise AssertionError('OPTIONS issued a DB transaction/operation in every window')
     for origin in origins:
         assert request('GET', '/posts/pub1', origin)[0] == 200
         assert request('GET', '/posts/draft1', origin)[0] == 403

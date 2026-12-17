@@ -60,5 +60,16 @@ with nyxis_local.tls_material('nyxis-sample-jwks-') as (cert, key), \
     finally:
         if proc is not None:
             out, err = nyxis_local.stop_output(proc)
-            assert b'sample-jwks-secret' not in out + err and err == b'', 'diagnostic leak'
+            assert b'sample-jwks-secret' not in out + err, 'diagnostic leak'
+# The log: only the fetch while the JWKS endpoint answered 503 wrote a line (its fixed class), before that request's
+# line; the fetches before it and after the endpoint recovered (the cause removed) wrote none. Each request answered 503
+# because the database refuses connections writes `nyxis database: unreachable` once, before its request line. Besides
+# the started line, every other line is one request's fixed line (method, the declared action and status only).
+R = nyxis_local.request
+DB = 'nyxis database: unreachable'
+nyxis_local.match_log(err.decode('utf-8').splitlines(),
+                      [f'nyxis started: port {PORT}', R('GET', 200)] + [DB, R('GET', 503, 'readPost')] * 4
+                      + ['nyxis jwks: unavailable', DB, R('GET', 503, 'readPost'), DB, R('GET', 503, 'readPost'),
+                         R('GET', 200), R('GET', 400)])
+checks += 1
 print(f'check-sample-jwks: {checks} checks passed (actual launcher, TLS refresh, libpq refusal; no Supabase)')

@@ -5,7 +5,9 @@ SIGTERM/SIGHUP unwind `finally` blocks (the IDD hook timeout must still stop chi
 drop test databases), and provides the child-process helpers that the checks used to copy.
 Nothing here prints credentials or child diagnostics.
 """
+import errno
 import os
+import re
 import signal
 import socket
 import subprocess
@@ -29,6 +31,18 @@ def scrub_docker_env(env):
         env.pop(name, None)
     env['DOCKER_CONTEXT'] = 'desktop-linux'
     return env
+
+
+def sql(statement, database='postgres', *, env):
+    """Run SQL in the local test container; suppress diagnostics that may contain secrets."""
+    result = subprocess.run(
+        ['docker', '--context', 'desktop-linux', 'exec', '-i', 'supabase_db_nyxis',
+         'psql', '-X', '-U', 'postgres', '-d', database, '-At', '-v', 'ON_ERROR_STOP=1'],
+        input=statement.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        env=env, timeout=30)
+    if result.returncode:
+        raise RuntimeError('local test SQL failed (diagnostics withheld)')
+    return result.stdout.decode().strip()
 
 
 def require_free_port(port):
@@ -127,23 +141,55 @@ def tls_material(prefix='nyxis-tls-'):
         yield cert, key
 
 
+class _Server6(http.server.ThreadingHTTPServer):
+    address_family = socket.AF_INET6
+
+
+def _loopback_servers(handler, port):
+    """Bind the same port on 127.0.0.1 and, where the host has it, on ::1."""
+    for attempt in range(10):
+        server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
+        try:
+            return [server, _Server6(('::1', server.server_port), handler)]
+        except OSError as error:
+            if error.errno in (errno.EADDRNOTAVAIL, errno.EAFNOSUPPORT):
+                return [server]  # no IPv6 loopback, so no client can reach ::1 either
+            server.server_close()
+            if port or error.errno != errno.EADDRINUSE or attempt == 9:
+                raise
+        except BaseException:
+            server.server_close()
+            raise
+
+
 @contextmanager
 def tls_server(handler, cert, key, port=0):
-    """Serve `handler` over TLS on 127.0.0.1 in a daemon thread; stop and close on exit."""
-    server = http.server.ThreadingHTTPServer(('127.0.0.1', port), handler)
+    """Serve `handler` over TLS on both loopback addresses in daemon threads; stop and close on exit.
+
+    Clients resolve `localhost` to ::1 first. With nothing listening there, a client whose
+    ephemeral source port happens to equal `port` connects to itself (TCP simultaneous open)
+    instead of being refused, and its TLS handshake fails without falling back to 127.0.0.1.
+    """
+    servers = _loopback_servers(handler, port)
+    workers = []
     try:
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(cert, key)
-        server.socket = context.wrap_socket(server.socket, server_side=True)
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
-        worker.start()
+        for server in servers:
+            server.socket = context.wrap_socket(server.socket, server_side=True)
         try:
-            yield server
+            for server in servers:
+                worker = threading.Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                workers.append((server, worker))
+            yield servers[0]
         finally:
-            server.shutdown()
-            worker.join(timeout=5)
+            for server, worker in workers:
+                server.shutdown()
+                worker.join(timeout=5)
     finally:
-        server.server_close()
+        for server in servers:
+            server.server_close()
 
 
 def local_jwks():
@@ -297,3 +343,29 @@ def auth_sessions(names, prefix='nyxis-auth-test-'):
                 failed = True
         if failed:
             raise RuntimeError('local test user cleanup failed (diagnostics withheld)')
+
+
+REQUEST_LINE = re.compile(r'nyxis request: ([A-Z-]+) ([A-Za-z_][A-Za-z0-9_]{0,63}|-) ([0-9]{3}|no response) '
+                          r'([0-9]+)ms id ([0-9a-f]{16})')
+
+
+def request(method, status, action=None):
+    """The expected per-request log line (`Log.Event.request`) of a request answered with `status`: `action` is the
+    declared action the request's handler calls first, None (written `-`) when the line names none."""
+    return ('request', method, action or '-', str(status))
+
+
+def match_log(logged, expected):
+    """The server's `nyxis ` lines equal `expected`, where an item is an exact line or `request(method, status,
+    action)` (the line's form is fixed; its milliseconds and ID vary). The IDs of the request lines are pairwise
+    distinct."""
+    assert len(logged) == len(expected), ('the log', logged, expected)
+    ids = []
+    for line, want in zip(logged, expected):
+        if isinstance(want, tuple):
+            m = REQUEST_LINE.fullmatch(line)
+            assert m and (m.group(1), m.group(2), m.group(3)) == want[1:], ('a request line', line, want)
+            ids.append(m.group(5))
+        else:
+            assert line == want, ('a log line', line, want)
+    assert len(set(ids)) == len(ids), ('request line IDs repeat', ids)

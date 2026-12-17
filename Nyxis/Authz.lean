@@ -476,8 +476,8 @@ def ExternalAuthorized (schema : Schema) (policies : Policies) (e : External) : 
     `destination` is the destination `decl` declared in the schema; the target row `row` exists in the state at decision
     time; and the URL is what nyxis decided from the destination declaration, the fixed path (or the row's URL column)
     and the primary key (`Nyxis.Db.callUrl`), and the body from the row's declared columns and (if `proposes`) the
-    proposed values that passed the decision (`callBodyOf`). The only room for the handler's values is the proposed
-    values, and they have passed the policy decision. -/
+    proposed values that passed the decision (`callBodyOf`). The handler selects the action and primary key and
+    proposes values; the key may enter the URL through `{key}`, and each call passes the policy decision. -/
 def CallRecorded (schema : Schema) (e : External) : Prop :=
   ∀ destination method url body mode, e.payload = .call destination method url body mode →
     ∃ target columns proposes decl row,
@@ -553,13 +553,37 @@ structure StepResult where
 -- with a WHERE clause).
 export Nyxis.Materials (matchingRows)
 
+/-- The decision of a read of row `key` of table `table`, given the policies' level `level` and the whole of the decision
+    materials `entities` of a read (for a read, `judgementEntities` is `Nyxis.Materials.entities` of the state and does
+    not depend on the row read). The same decision as `permits` for that read when `level` is the policies' level
+    (`permittedRows_eq_filter`). -/
+def permitsRead (schema : Schema) (policies : Policies) (principal : Principal) (generated : Generated)
+    (action : EntityUID) (table : Table) (level : Nat) (entities : Entities) (key : Key) : Bool :=
+  let req := judgementRequest schema principal generated action (.read table key)
+  Nyxis.Materials.premisesHold schema.types req && isPermitted policies req (entities.sliceAtLevel req level)
+
 /-- List candidates: the current rows of table `table` that match the query's filters and that Cedar decided permit with
     the same decision materials as a read of that row (`Operation.read table key`) (principal, action, resource = that
-    row; no proposed values). The list count is this length, and the rows returned are these sorted and paged. -/
+    row; no proposed values). The list count is this length, and the rows returned are these sorted and paged. The
+    policies' level and the whole of the decision materials of a read are determined once per list and shared by all
+    candidates (`permitsRead`); the result equals deciding each candidate with `permits` (`permittedRows_eq_filter`). -/
 def permittedRows (schema : Schema) (policies : Policies) (principal : Principal) (generated : Generated)
     (store : Store) (action : EntityUID) (table : Table) (query : ListQuery) : List (Key × Row) :=
+  let shared := (Nyxis.Materials.levelOf policies schema.types).map fun level =>
+    (level, Nyxis.Materials.entities schema.types schema.parents schema.memberships store)
   (matchingRows store table query.filters).filter fun kv =>
-    permits schema policies principal generated store action (Operation.read table kv.1)
+    match shared with
+    | none => false
+    | some (level, entities) => permitsRead schema policies principal generated action table level entities kv.1
+
+/-- The list candidates are the rows matching the filters whose read `permits` decides permit. -/
+theorem permittedRows_eq_filter (schema : Schema) (policies : Policies) (principal : Principal)
+    (generated : Generated) (store : Store) (action : EntityUID) (table : Table) (query : ListQuery) :
+    permittedRows schema policies principal generated store action table query
+      = (matchingRows store table query.filters).filter fun kv =>
+          permits schema policies principal generated store action (Operation.read table kv.1) := by
+  unfold permittedRows permits
+  cases Nyxis.Materials.levelOf policies schema.types <;> rfl
 
 /-- The rows a list returns: the permitted candidates (`permittedRows`) sorted and paged (`ListQuery.select`). -/
 def listRows (schema : Schema) (policies : Policies) (principal : Principal) (generated : Generated)
@@ -571,8 +595,9 @@ theorem permittedRows_authorized (schema : Schema) (policies : Policies) (princi
     (generated : Generated) (store : Store) (action : EntityUID) (table : Table) (query : ListQuery)
     (kv : Key × Row) (h : kv ∈ permittedRows schema policies principal generated store action table query) :
     isPermitted policies (judgementRequest schema principal generated action (.read table kv.1))
-      (judgementEntities schema principal store (.read table kv.1)) = true :=
-  permits_authorized _ _ _ _ _ _ _ (List.mem_filter.mp h).2
+      (judgementEntities schema principal store (.read table kv.1)) = true := by
+  rw [permittedRows_eq_filter] at h
+  exact permits_authorized _ _ _ _ _ _ _ (List.mem_filter.mp h).2
 
 /-! ## Uniqueness and referential integrity
 
@@ -642,8 +667,9 @@ def referencing (store : Store) (r : Reference) (uid : EntityUID) : List (Key ×
 
 /-- The plan of a delete cascade: when deleting the row with primary key `key` of table `table`, the rows removed by
     `cascade` declarations (rows referring to that row, rows referring to those, … deepest first) and the action that
-    decides each row. `fuel` is the limit on the number of steps followed (the number of declarations + 1, which
-    terminates if the declarations have no cycle; the check of the sources rejects cycles). -/
+    decides each row. `fuel` is the limit on the number of steps followed (the number of declarations + 1, which is
+    expected to suffice when the declarations have no cycle; that is not proven, and the run-time check is
+    `cascadeBounded`). -/
 def cascadePlan (schema : Schema) (store : Store) : Nat → Table → Key → List (EntityUID × Table × Key)
   | 0, _, _ => []
   | fuel + 1, table, key =>
@@ -661,6 +687,24 @@ def dedupePlan (plan : List (EntityUID × Table × Key)) : List (EntityUID × Ta
 
 /-- The limit on the number of cascade steps. -/
 def cascadeFuel (schema : Schema) : Nat := schema.constraints.references.length + 1
+
+/-- Whether `n` `cascade` declarations can be followed one after another starting from table `start` (each
+    declaration refers to the table the previous one belongs to). Looks at the declarations only, not at rows. -/
+def cascadeDeep (schema : Schema) (start : Table) : Nat → Bool
+  | 0 => true
+  | n + 1 =>
+    (schema.constraints.references.filter (·.target == start)).any fun r =>
+      match r.onDelete with
+      | .restrict => false
+      | .cascade _ => cascadeDeep schema r.table n
+
+/-- No referenced table starts a run of `cascadeFuel` `cascade` declarations, so no cascade over rows can use all of
+    its steps. Declarations without a cycle would satisfy this (a run longer than the number of declarations repeats
+    one); that implication is not proven, and a schema that fails the check is rejected
+    (`PostgresShape.validateSchema`).
+    -/
+def cascadeBounded (schema : Schema) : Bool :=
+  schema.constraints.references.all fun r => !cascadeDeep schema r.target (cascadeFuel schema)
 
 /-- The cascade plan of a delete operation (may contain duplicates). Empty for operations other than delete. -/
 def cascadePlanOf (schema : Schema) (store : Store) : Operation → List (EntityUID × Table × Key)
@@ -965,9 +1009,11 @@ theorem stepOp_authorized (schema : Schema) (policies : Policies) (principal : P
     · simp at h
   · simp at h
 
-/-- If `stepOp` passed a (primary key, row) pair to the handler, the operation is a read, there is neither a cascade nor
-    a constraint violation, it issued exactly that one read from the state at decision time, and the row is the row that
-    primary key points to in that state. -/
+/-- If `stepOp` passed a (primary key, row) pair to the handler, the operation is a read, and among the records it
+    issued there is one for `principal` and `generated` that is authorized, with the state at decision time and the
+    action, whose operation is the read `op` itself, of some primary key; the row of the pair is the row that key
+    points to in that state. Not stated here: that this key is the pair's first component, or that no other record
+    was issued. -/
 theorem stepOp_entries (schema : Schema) (policies : Policies) (principal : Principal) (generated : Generated)
     (store : Store) (action : EntityUID) (effect : Nyxis.Db.Effect) (op : Operation) (key : Key) (kv : Key × Row)
     (heff : schema.effectOf action = some effect)
@@ -1249,9 +1295,9 @@ theorem step_result (schema : Schema) (policies : Policies) (principal : Princip
 
 /-- The result value of an external effect does not change the issued DB operations, the external-effect records or the
     state (only the result passed to the handler changes). The connection layer decides and reads the record before
-    obtaining the result, and after obtaining it advances the same call with the result. The only path by which a
-    response value enters the decision of a later call is the `values` the handler proposes in another action, and that
-    passes the decision of (1). -/
+    obtaining the result, and after obtaining it advances the same call with the result. The handler may use that result
+    to choose later actions, keys, proposed values and list queries; each later call is decided separately by the
+    authorization layer. This theorem fixes the current call's inputs and says nothing about those later choices. -/
 theorem step_external_indep (schema : Schema) (policies : Policies) (principal : Principal) (generated : Generated)
     (store : Store) (action : EntityUID) (key : Key) (values : Row) (query : ListQuery) (e₁ e₂ : ExternalResult) :
     (step schema policies principal generated store action key values query e₁).issued
@@ -1345,8 +1391,32 @@ def coversIntegrity (schema : Schema) (policies : Policies) (k : Known) (princip
   coversReferences schema k op && coversCascade schema policies principal generated k plan &&
     coversOp schema policies (k.removeAll plan) principal generated action op
 
-/-- Whether the decision materials of one action call (`step`) are covered: for a list, `coversOp` for the read of each
-    fetched row of the target table that matches the filters; for an external effect, `coversOp` for the operation of
+/-- Whether the decision materials of a list are covered: `coversOp` for the read of each fetched row of table `table`
+    that matches the filters (`coversList_eq`). The policies' level and the whole of the decision materials of a read
+    (which do not depend on the row read) are determined once and shared by all rows. -/
+def coversList (schema : Schema) (policies : Policies) (k : Known) (principal : Principal)
+    (generated : Generated) (action : EntityUID) (table : Table) (query : ListQuery) : Bool :=
+  let rows := matchingRows k.rows table query.filters
+  match Nyxis.Materials.levelOf policies schema.types with
+  | none => rows.all fun kv => k.decided ⟨table, kv.1⟩
+  | some level =>
+    let entities := Nyxis.Materials.entities schema.types schema.parents schema.memberships k.rows
+    rows.all fun kv => k.decided ⟨table, kv.1⟩ &&
+      Nyxis.Materials.closedAt entities (k.knows schema.types schema.memberships)
+        (judgementRequest schema principal generated action (.read table kv.1)) level
+
+theorem coversList_eq (schema : Schema) (policies : Policies) (k : Known) (principal : Principal)
+    (generated : Generated) (action : EntityUID) (table : Table) (query : ListQuery) :
+    coversList schema policies k principal generated action table query
+      = (matchingRows k.rows table query.filters).all fun kv =>
+          coversOp schema policies k principal generated action (.read table kv.1) := by
+  unfold coversList coversOp
+  split
+  · simp only [Operation.target, Bool.and_true]
+  · rfl
+
+/-- Whether the decision materials of one action call (`step`) are covered: for a list, `coversList` (`coversOp` for the
+    read of each fetched row of the target table that matches the filters); for an external effect, `coversOp` for the operation of
     its decision materials (there is no constraint check); otherwise, `coversOp` for the built operation, plus the
     decision materials of constraints and the cascade. -/
 def coversStep (schema : Schema) (policies : Policies) (k : Known) (principal : Principal)
@@ -1355,8 +1425,7 @@ def coversStep (schema : Schema) (policies : Policies) (k : Known) (principal : 
   | none => true
   | some effect =>
     match effect.kind with
-    | .list => (matchingRows k.rows effect.table query.filters).all fun kv =>
-        coversOp schema policies k principal generated action (.read effect.table kv.1)
+    | .list => coversList schema policies k principal generated action effect.table query
     | .upload | .download | .mail _ _ | .call .. =>
       coversOp schema policies k principal generated action (Operation.ofEffect effect key values)
     | .read | .insert | .update _ | .delete =>
@@ -1366,8 +1435,9 @@ def coversStep (schema : Schema) (policies : Policies) (k : Known) (principal : 
 
 /-- The rows the decision looks at through filters (table and filters): for a list, the filters of the query on the
     target table; for an external effect, none; otherwise, the filters the constraint check looks at
-    (`integrityFilters`). The connection layer fetches all these rows, and their agreement is a premise of
-    `step_eq_of_covers`. -/
+    (`integrityFilters`). The connection layer fetches all these rows and checks that it recorded each of them
+    (`coversFilters`); their agreement is a premise of `step_eq_of_covers`, which `rowFilters_eq_of_fetched` derives
+    from that check and the consistency of the fetch. -/
 def rowFilters (schema : Schema) (store : Store) (action : EntityUID) (key : Key) (values : Row)
     (query : ListQuery) : List (Table × List Filter) :=
   match schema.effectOf action with
@@ -1472,8 +1542,7 @@ theorem permittedRows_eq_of_covers (schema : Schema) (policies : Policies) (k : 
       (fun kv => coversOp schema policies k principal generated action (.read table kv.1)) = true) :
     permittedRows schema policies principal generated k.rows action table query
       = permittedRows schema policies principal generated full action table query := by
-  unfold permittedRows
-  rw [← htable]
+  rw [permittedRows_eq_filter, permittedRows_eq_filter, ← htable]
   apply List.filter_congr
   intro kv hkv
   exact permits_eq_of_covers schema policies k full principal generated action _ hc
@@ -1702,6 +1771,108 @@ theorem Known.decided_removeAll : ∀ (plan : List (EntityUID × Table × Key)) 
   | [], _, _, hd => hd
   | e :: rest, k, u, hd =>
     Known.decided_removeAll rest (k.remove e.2.1 e.2.2) u (Known.decided_remove e.2.1 e.2.2 hd)
+
+/-- Removing a row keeps the entities the partial fetch has an answer for (the removed entity is recorded as absent, and
+    the records of fetched membership rows are kept). -/
+theorem Known.knows_remove {k : Known} (ts : Cedar.Validation.Schema) (mc : Nyxis.Materials.MembershipColumns)
+    (t : Table) (key : Key) {u : EntityUID} (h : k.knows ts mc u = true) :
+    (k.remove t key).knows ts mc u = true := by
+  simp only [Known.knows, Bool.or_eq_true, Bool.and_eq_true] at h ⊢
+  rcases h with h | ⟨hd, hm⟩
+  · exact Or.inl h
+  · exact Or.inr ⟨Known.decided_remove t key hd, hm⟩
+
+/-- Every entity of the decision's entities after removing a row is an entity before the removal and refers to the
+    same entities through its attributes (its ancestors may differ when the removed row is a membership row, but the
+    reachable set does not follow ancestors). -/
+theorem entities_remove (ts : Cedar.Validation.Schema) (pc : Nyxis.Materials.ParentColumns)
+    (mc : Nyxis.Materials.MembershipColumns) (s : Store) (t : Table) (key : Key) (u : EntityUID) (d₁ : EntityData)
+    (h : (Nyxis.Materials.entities ts pc mc (s.apply (.delete t key)).1).find? u = some d₁) :
+    ∃ d₂, (Nyxis.Materials.entities ts pc mc s).find? u = some d₂ ∧ d₁.sliceEUIDs = d₂.sliceEUIDs := by
+  simp only [Store.apply] at h
+  split at h
+  · rcases (Nyxis.Materials.entities_find?_iff ts pc mc _ _ u d₁).mp h with ⟨row, hf, hconf, rfl⟩ | ⟨entry, ha, rfl⟩
+    · rw [find?_remove] at hf
+      split at hf
+      · cases hf
+      · exact ⟨_, (Nyxis.Materials.entities_find?_iff ts pc mc _ _ u _).mpr (Or.inl ⟨row, hf, hconf, rfl⟩), rfl⟩
+    · exact ⟨_, (Nyxis.Materials.entities_find?_iff ts pc mc _ _ u _).mpr (Or.inr ⟨entry, ha, rfl⟩), rfl⟩
+  · exact ⟨d₁, h, rfl⟩
+
+/-- **Removing a row keeps a closure.** If every entity reachable from the request on the fetched rows has an answer
+    (`Materials.closedAt`), the same holds for the partial fetch after removing a row: the reachable set only shrinks
+    (`Materials.reach_subset`) and no answer is lost. -/
+theorem closedAt_remove (ts : Cedar.Validation.Schema) (pc : Nyxis.Materials.ParentColumns)
+    (mc : Nyxis.Materials.MembershipColumns) (k : Known) (t : Table) (key : Key) (req : Request) (level : Nat)
+    (h : Nyxis.Materials.closedAt (Nyxis.Materials.entities ts pc mc k.rows) (k.knows ts mc) req level = true) :
+    Nyxis.Materials.closedAt (Nyxis.Materials.entities ts pc mc (k.remove t key).rows)
+      ((k.remove t key).knows ts mc) req level = true := by
+  have hs := Nyxis.Materials.closedAt_spec h
+  unfold Nyxis.Materials.closedAt
+  refine Cedar.Data.Set.all_eq_true.mpr fun u hu => Known.knows_remove ts mc t key (hs u ?_)
+  exact Nyxis.Materials.reach_subset _ _ (entities_remove ts pc mc k.rows t key) level _ u hu
+
+/-- The check `coversOp` of an operation other than an insert that passes on a partial fetch passes on the partial fetch
+    after removing a row. (For an insert the decision's entities include the proposed row; not stated.) -/
+theorem coversOp_remove (schema : Schema) (policies : Policies) (k : Known) (principal : Principal)
+    (generated : Generated) (action : EntityUID) (op : Operation) (hni : ∀ t key row, op ≠ .insert t key row)
+    (t : Table) (key : Key)
+    (h : coversOp schema policies k principal generated action op = true) :
+    coversOp schema policies (k.remove t key) principal generated action op = true := by
+  have je : ∀ s, judgementEntities schema principal s op
+      = Nyxis.Materials.entities schema.types schema.parents schema.memberships s := by
+    intro s
+    cases op <;> first | rfl | exact absurd rfl (hni _ _ _)
+  unfold coversOp at h ⊢
+  simp only [Bool.and_eq_true] at h ⊢
+  refine ⟨Known.decided_remove t key h.1, ?_⟩
+  have h2 := h.2
+  cases hl : Nyxis.Materials.levelOf policies schema.types with
+  | none => rfl
+  | some level =>
+    rw [hl] at h2
+    simp only [je] at h2 ⊢
+    exact closedAt_remove _ _ _ k t key _ level h2
+
+/-- The same after removing all rows of a cascade plan. -/
+theorem coversOp_removeAll (schema : Schema) (policies : Policies) (principal : Principal)
+    (generated : Generated) (action : EntityUID) (op : Operation) (hni : ∀ t key row, op ≠ .insert t key row) :
+    ∀ (plan : List (EntityUID × Table × Key)) (k : Known),
+      coversOp schema policies k principal generated action op = true →
+      coversOp schema policies (k.removeAll plan) principal generated action op = true
+  | [], _, h => h
+  | e :: rest, k, h =>
+    coversOp_removeAll schema policies principal generated action op hni rest (k.remove e.2.1 e.2.2)
+      (coversOp_remove schema policies k principal generated action op hni e.2.1 e.2.2 h)
+
+/-- If `coversOp` passes on one partial fetch for the delete of every row of a plan, `coversCascade` (which checks each
+    delete after removing the previous rows) passes on it. -/
+theorem coversCascade_of_forall (schema : Schema) (policies : Policies) (principal : Principal)
+    (generated : Generated) :
+    ∀ (plan : List (EntityUID × Table × Key)) (k : Known),
+      (∀ e ∈ plan, coversOp schema policies k principal generated e.1 (.delete e.2.1 e.2.2) = true) →
+      coversCascade schema policies principal generated k plan = true
+  | [], _, _ => by simp only [coversCascade]
+  | (action, t, key) :: rest, k, h => by
+    simp only [coversCascade, Bool.and_eq_true]
+    refine ⟨h (action, t, key) List.mem_cons_self, ?_⟩
+    apply coversCascade_of_forall schema policies principal generated rest
+    intro e he
+    exact coversOp_remove schema policies k principal generated e.1 _ (by intro _ _ _ hh; cases hh) t key
+      (h e (List.mem_cons_of_mem _ he))
+
+/-- **For a delete, the checks before any removal imply the checks after the removals.** If `coversOp` passes on one
+    partial fetch for the delete and for the delete of every row of the deletion plan computed on its rows,
+    `coversIntegrity` of the delete passes on it (a delete places no row, so there are no referenced rows to check). -/
+theorem coversIntegrity_delete (schema : Schema) (policies : Policies) (k : Known) (principal : Principal)
+    (generated : Generated) (action : EntityUID) (t : Table) (key : Key)
+    (hop : coversOp schema policies k principal generated action (.delete t key) = true)
+    (hplan : ∀ e ∈ deletePlan schema k.rows (.delete t key),
+      coversOp schema policies k principal generated e.1 (.delete e.2.1 e.2.2) = true) :
+    coversIntegrity schema policies k principal generated action (.delete t key) = true := by
+  simp only [coversIntegrity, Bool.and_eq_true]
+  refine ⟨⟨rfl, coversCascade_of_forall schema policies principal generated _ k hplan⟩, ?_⟩
+  exact coversOp_removeAll schema policies principal generated action _ (by intro _ _ _ hh; cases hh) _ k hop
 
 /-- Agreement of two cascade results: success or denial is the same, and if both succeed, the state of the fetched rows
     is the rows of the partial fetch after removing the plan's rows, which is consistent with the full state, and the
@@ -1937,6 +2108,7 @@ theorem step_eq_of_covers (schema : Schema) (policies : Policies) (k : Known) (f
     cases kind
     case list =>
       dsimp only at hcov hfetch ⊢
+      rw [coversList_eq] at hcov
       rw [permittedRows_eq_of_covers schema policies k full principal generated action table query hc
         (hfetch (table, query.filters) List.mem_cons_self) hcov]
       exact ⟨rfl, by simp only [List.map_map, Function.comp_def], rfl⟩
@@ -1957,5 +2129,97 @@ theorem step_eq_of_covers (schema : Schema) (policies : Policies) (k : Known) (f
       simp only [Bool.and_eq_true] at hcov
       obtain ⟨ho, hi⟩ := stepOp_eq_of_covers schema policies k full principal generated action _ _ hc hcov.1 hcov.2 hfetch
       exact ⟨ho, hi, by rw [stepOp_external, stepOp_external]⟩
+
+/-! ### Checking that the fetch recorded every filter the decision looks at
+
+`step_eq_of_covers` takes as a premise that the row sequences the decision looks at through filters (`rowFilters`) agree
+with the full state. `coversFilters` checks executably that the fetch recorded each of those filters as fully fetched
+(`Known.fetched`) and that the fetched rows form a canonical map. With that check, the premise follows from the
+consistency of the fetch alone (`rowFilters_eq_of_fetched`): what remains to be trusted about a fetch is only that what
+it recorded is true of the DB (`Known.Consistent`), not that it asked for everything the decision needs. -/
+
+/-- Processing a delete cascade keeps a state canonical. -/
+theorem cascadeRun_wf (schema : Schema) (policies : Policies) (principal : Principal) (generated : Generated) :
+    ∀ (plan : List (EntityUID × Table × Key)) (store : Store), store.WellFormed →
+      ∀ s issued, cascadeRun schema policies principal generated store plan = some (s, issued) → s.WellFormed
+  | [], store, hwf, s, issued, h => by
+    simp only [cascadeRun, Option.some.injEq, Prod.mk.injEq] at h
+    exact h.1 ▸ hwf
+  | (action, t, k) :: rest, store, hwf, s, issued, h => by
+    simp only [cascadeRun] at h
+    split at h
+    · split at h
+      · rename_i s' issued' heq
+        simp only [Option.some.injEq, Prod.mk.injEq] at h
+        exact h.1 ▸ cascadeRun_wf schema policies principal generated rest _ (Store.apply_wf store hwf _) s' issued' heq
+      · cases h
+    · cases h
+
+/-- Processing a row operation keeps a state canonical. -/
+theorem stepOp_store_wf (schema : Schema) (policies : Policies) (principal : Principal) (generated : Generated)
+    (store : Store) (action : EntityUID) (effect : Nyxis.Db.Effect) (op : Operation) (hwf : store.WellFormed) :
+    (stepOp schema policies principal generated store action effect op).store.WellFormed := by
+  unfold stepOp
+  repeat' split
+  all_goals first
+    | exact hwf
+    | (rename_i s issued heq _
+       exact Store.apply_wf s (cascadeRun_wf schema policies principal generated _ store hwf s issued heq) op)
+
+/-- Processing one action call keeps a state canonical. -/
+theorem step_store_wf (schema : Schema) (policies : Policies) (principal : Principal) (generated : Generated)
+    (store : Store) (action : EntityUID) (key : Key) (values : Row) (query : ListQuery) (external : ExternalResult)
+    (hwf : store.WellFormed) :
+    (step schema policies principal generated store action key values query external).store.WellFormed := by
+  unfold step
+  split
+  · exact hwf
+  · split
+    · exact hwf
+    all_goals first
+      | exact stepOp_store_wf schema policies principal generated store action _ _ hwf
+      | (unfold externalStep; repeat' split) <;> exact hwf
+
+/-- Whether the partial fetch recorded every filter the decision of one action call looks at (an executable check): the
+    fetched rows form a canonical map (so that the rows of a table come in primary-key order), and each table and
+    filters of `rowFilters` (list candidates, rows with the same values as a uniqueness group, rows referring to a row
+    being deleted), computed on the fetched rows, is in the record of fully fetched filters `Known.fetched`. -/
+def coversFilters (schema : Schema) (k : Known) (action : EntityUID) (key : Key) (values : Row)
+    (query : ListQuery) : Bool :=
+  k.rows.wellFormed && (rowFilters schema k.rows action key values query).all fun tf => k.fetched.contains tf
+
+/-- If the fetch is consistent with a canonical full state and passes `coversFilters`, the row sequences the decision
+    looks at through filters agree with the full state (the third premise of `step_eq_of_covers`). -/
+theorem rowFilters_eq_of_fetched (schema : Schema) (k : Known) (full : Store) (action : EntityUID) (key : Key)
+    (values : Row) (query : ListQuery) (hc : k.Consistent full) (hwf : full.WellFormed)
+    (hf : coversFilters schema k action key values query = true) :
+    ∀ tf ∈ rowFilters schema k.rows action key values query,
+      matchingRows k.rows tf.1 tf.2 = matchingRows full tf.1 tf.2 := by
+  simp only [coversFilters, Bool.and_eq_true, List.all_eq_true, List.contains_iff_mem] at hf
+  intro tf htf
+  exact Nyxis.Materials.matchingRows_eq_of_agree (Cedar.Data.Map.wellFormed_correct.mp hf.1) hwf
+    (hc.2.2 tf (hf.2 tf htf))
+
+/-- **Agreement of `step` under partial fetching, from the executable checks**: if the fetch is consistent with a
+    canonical full state and passes both checks (`coversStep` and `coversFilters`), the result, the issued operations
+    and the external-effect records of `step` on the fetched rows agree with those on the full state
+    (`step_eq_of_covers`, with its premise about filtered rows discharged by `rowFilters_eq_of_fetched`). -/
+theorem step_eq_of_fetched (schema : Schema) (policies : Policies) (k : Known) (full : Store)
+    (principal : Principal) (generated : Generated) (action : EntityUID) (key : Key) (values : Row)
+    (query : ListQuery) (external : ExternalResult)
+    (hc : k.Consistent full) (hwf : full.WellFormed)
+    (hcov : coversStep schema policies k principal generated action key values query = true)
+    (hf : coversFilters schema k action key values query = true) :
+    (step schema policies principal generated k.rows action key values query external).outcome
+        = (step schema policies principal generated full action key values query external).outcome ∧
+    (step schema policies principal generated k.rows action key values query external).issued.map
+        (fun i => (i.principal, i.generated, i.action, i.op))
+        = (step schema policies principal generated full action key values query external).issued.map
+            (fun i => (i.principal, i.generated, i.action, i.op)) ∧
+    (step schema policies principal generated k.rows action key values query external).external.map External.view
+        = (step schema policies principal generated full action key values query external).external.map
+            External.view :=
+  step_eq_of_covers schema policies k full principal generated action key values query external hc hcov
+    (rowFilters_eq_of_fetched schema k full action key values query hc hwf hf)
 
 end Nyxis.Authz

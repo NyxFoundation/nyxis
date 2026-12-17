@@ -1,8 +1,9 @@
 // Cedar policies of the second official sample (team-docs). Valid against schema.cedarschema.
 //
 // Every operation not written here is denied (Cedar's default is deny). No operation is permitted to the anonymous
-// principal. nyxis determines the principal from the request's JWT, the resource from the current DB row (for inserts
-// and updates, the proposed values), and `context.now` from the current time nyxis determined per request.
+// principal. nyxis determines the principal from the request's JWT (for a notification on the billing service's receive
+// path, from the signature it verified: `Billing`), the resource from the current DB row (for inserts and updates, the
+// proposed values), and `context.now` from the current time nyxis determined per request.
 //
 // Membership is represented by membership rows (Membership). A user entity has the team and org of its own membership
 // rows as parents, so `principal in resource.org` means "the principal belongs to some team of the resource's org", and
@@ -35,7 +36,7 @@ permit (
 
 // The person who creates an org becomes its only owner. The editor and viewer teams point at distinct teams that do not
 // exist yet (an org cannot point at an existing team — another org's team — and turn that team's memberships into a
-// role of this org).
+// role of this org). A new org is on the plan "free".
 @id("create-org-as-owner")
 permit (
   principal is User,
@@ -45,7 +46,32 @@ permit (
   resource.owners == [principal] &&
   !(resource.editors has org) &&
   !(resource.viewers has org) &&
-  resource.editors != resource.viewers
+  resource.editors != resource.viewers &&
+  resource.plan == "free"
+};
+
+// Applying for the plan "pro" at the billing service (an external effect; sync) is owner only, and only while the org
+// is on "free". Applying changes nothing in the DB.
+@id("checkout-plan-as-owner")
+permit (
+  principal is User,
+  action == Action::"checkoutPlan",
+  resource is Org
+) when {
+  resource.owners.contains(principal) &&
+  resource.plan == "free"
+};
+
+// The plan is written only by the billing service — the principal of a notification whose signature nyxis verified —
+// and only to "free" or "pro". No policy permits a user to write it (and setPlan lists no user principal).
+@id("set-plan-as-billing")
+permit (
+  principal is Billing,
+  action == Action::"setPlan",
+  resource is Org
+) when {
+  context.values has plan &&
+  (context.values.plan == "free" || context.values.plan == "pro")
 };
 
 // An org row can be read only by owners and users who belong to one of its teams (the same condition for listing).
@@ -162,16 +188,19 @@ permit (
   resource.summary == ""
 };
 
-// Calling the summarizer API (an external effect; sync) is only for owners of the org and users in the editor team.
-// nyxis determines the content sent (the document's title and body) and the destination from the approved declaration.
+// Calling the summarizer API (an external effect; sync) is only for owners of the org and users in the editor team, and
+// only while the org is on the plan "pro" (the plan is the org row's current value, which only the billing service's
+// notifications change). nyxis determines the content sent (the document's title and body) and the destination from
+// the approved declaration.
 @id("summarize-doc-as-editor")
 permit (
   principal is User,
   action == Action::"summarizeDoc",
   resource is Doc
 ) when {
-  resource.org.owners.contains(principal) ||
-  (principal in resource.org.editors && resource.org.editors.org == resource.org)
+  (resource.org.owners.contains(principal) ||
+   (principal in resource.org.editors && resource.org.editors.org == resource.org)) &&
+  resource.org.plan == "pro"
 };
 
 // Recording a summary is only for owners of the org and users in the editor team, and an empty summary cannot be

@@ -5,7 +5,7 @@ open Nyxis Nyxis.Internal LeanPq.Extern
 
 private def check (name : String) (schema : Authz.Schema) (expectedSuccess : Bool)
     (expectedEvents : List String) (failAt : Option Nat := none)
-    (badTag := false) (badCommit := false) : IO Unit := do
+    (badTag := false) (badCommit := false) (received := false) : IO Unit := do
   let events ← IO.mkRef ([] : List String)
   let state ← IO.mkRef PGTransactionStatus.idle
   let count ← IO.mkRef 0
@@ -22,7 +22,9 @@ private def check (name : String) (schema : Authz.Schema) (expectedSuccess : Boo
       | "ROLLBACK" => state.set .idle; pure "ROLLBACK"
       | _ => throw (IO.userError "unexpected control command") }
   -- After all tables: foreign keys and indexes, and finally the reserved table `_nyxis_outbox` and its partial index.
-  let after := (PostgresSql.foreignKeys schema).toOption.getD [] ++ PostgresSql.outbox
+  -- When the sources declare a receiving service (`received`), the reserved table `_nyxis_received` comes last.
+  let after := (PostgresSql.foreignKeys schema).toOption.getD [] ++ PostgresSql.outbox ++
+    (if received then PostgresSql.received else [])
   let driver : PostgresInit.Driver := {
     create := fun command => do
       let i ← count.get
@@ -39,6 +41,7 @@ private def check (name : String) (schema : Authz.Schema) (expectedSuccess : Boo
         let some (expected, tag) := after[i - schema.tables.length]? | throw (IO.userError "extra DDL")
         unless expected == command do throw (IO.userError "wrong DDL after the tables")
         events.modify (· ++ [if tag == "ALTER TABLE" then "alter"
+          else if command.sql.startsWith "CREATE TABLE \"public\".\"_nyxis_received\"" then "received"
           else if command.sql.startsWith "CREATE TABLE" then "outbox" else "index"])
         if failAt == some i then throw (IO.userError "injected DDL failure")
         return tag }
@@ -58,6 +61,16 @@ def main : IO Unit := do
   let outbox := ["outbox", "index"]
   check "fixture schema DDL and checked commit" Test.Fixture.schema true (begin ++ creates ++ outbox ++ ["COMMIT"])
   check "empty schema" { Test.Fixture.schema with tables := [] } true (begin ++ outbox ++ ["COMMIT"])
+  -- The reserved table `_nyxis_received` (processed notifications) only when a destination declares receiving.
+  let receive : Db.Receive := { path := "/hooks/pay", scheme := .stripeV1, secret := "NYXIS_RECV_PAY", event := .body "id" }
+  let receiving : Db.Destination := { base := none, auth := .none, receive := some receive }
+  let sending : Db.Destination := { base := some "https://api.example.com", auth := .bearer "NYXIS_EXT_PAY" }
+  check "receiving sources add _nyxis_received" { Test.Fixture.schema with destinations := [("Pay", receiving)] } true
+    (begin ++ creates ++ outbox ++ ["received", "COMMIT"]) (received := true)
+  check "sending-only sources have no _nyxis_received" { Test.Fixture.schema with destinations := [("Pay", sending)] }
+    true (begin ++ creates ++ outbox ++ ["COMMIT"])
+  check "reserved received table name before BEGIN" { Test.Fixture.schema with
+    tables := Test.Fixture.schema.tables ++ [(⟨"_nyxis_received", []⟩, ["x"])] } false []
   check "reserved outbox table name before BEGIN" { Test.Fixture.schema with
     tables := Test.Fixture.schema.tables ++ [(⟨"_nyxis_outbox", []⟩, ["x"])] } false []
   check "duplicate table before BEGIN" { Test.Fixture.schema with
@@ -92,4 +105,4 @@ def main : IO Unit := do
       pure false
     catch _ => pure true
   unless failed do throw (IO.userError "connection failure reported success")
-  IO.println "PostgreSQL initialization: 15 injected cases and real connection refusal passed"
+  IO.println "PostgreSQL initialization: 18 injected cases and real connection refusal passed"

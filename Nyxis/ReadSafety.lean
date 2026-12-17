@@ -17,8 +17,9 @@ theorem apply_row (store : Store) (op : Operation) (row : Row)
     ∃ table key, op = .read table key ∧ store.find? table key = some row :=
   Store.apply_row store op row h
 
-/-- For any schema, policies, principal, current Store and call, if a row `row` is returned to the handler, then the
-same call recorded a read of the call's primary key, whose principal is the principal of that request, whose operation
+/-- For any schema, policies, principal, current Store and call, if a successful single-row read result
+(`Outcome.ok (some row)`) is returned to the handler, then the same call recorded a read of the call's primary key,
+whose principal is the principal of that request, whose operation
 is authorized by Cedar, and `row` is the target row in the prior Store. There is no path that puts other rows used for
 internal decisions directly into the result (the general form, including each pair of a list, is
 `Runtime.step_entries`). -/
@@ -62,8 +63,8 @@ theorem replay_runHandler (schema : Schema) (policies : Policies) (principal : P
     intro store exts
     exact ih _ _ _
 
-/-- For any adaptive, multi-call handler, each row passed to its continuations has an authorized read in that
-execution's issued list, and the row matches the target row in the state just before that operation. This includes calls
+/-- For any adaptive, multi-call handler, each successful single-row read result (`Outcome.ok (some row)`) passed to its
+continuations has an authorized read in that execution's issued list, and the row matches the target row in the state just before that operation. This includes calls
 after a write has changed the state (the successful-read case of `Runtime.calls_entries`). -/
 theorem outcomes_row_authorized (schema : Schema) (policies : Policies) (principal : Principal)
     (generated : Generated) (h : Handler α) : ∀ store exts row,
@@ -91,8 +92,9 @@ def replayRequest (app : App) (r : AuthenticatedRequest) (os : List Outcome) : O
   | some handler => replay handler os
 
 /-- For any request, the whole response of the pure HTTP model (status/body) can be reproduced from the request and the
-sequence of results passed to the continuations, and each row corresponds to an authorized read of that request. This is
-not a theorem about the real HTTP connection code, nor an unconditional non-interference result that includes the
+sequence of results passed to the continuations, and each successful single-row read result (`Outcome.ok (some row)`)
+corresponds to an authorized read of that request. This is not a theorem about the real HTTP connection code, nor an
+unconditional non-interference result that includes the
 decisions. -/
 theorem handleRequest_read_safety (app : App) (store : Store) (r : AuthenticatedRequest) :
     replayRequest app r (requestOutcomes app store r) = some (handleRequest app store r).result ∧

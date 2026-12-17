@@ -27,5 +27,6 @@ The end of `TeamDocs.lean` audits the whole app, and `Main.lean` performs startu
 
 Build outputs are in `.lake/build/bin/` in this directory.
 `teamDocs` requires `NYXIS_DATABASE_URL` and `NYXIS_SUPABASE_ISSUER`,
-and for browsers `NYXIS_CORS_ORIGINS` is also specified. `initTeamDocsDatabase` is only for explicitly preparing new tables.
+and for browsers `NYXIS_CORS_ORIGINS` is also specified. `initTeamDocsDatabase` is only for explicitly preparing new tables; it also records the approved sources as version 1 of the applied history,
+and `teamDocs` refuses to start on a database whose latest applied sources are other sources or that has none.
 For the integration test on local Supabase, see [the official sample's README](../README.md).

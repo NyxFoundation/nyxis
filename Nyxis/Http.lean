@@ -41,7 +41,8 @@ def selectHeaders (headers : Std.Http.Headers) : List (RequestHeader × String) 
 /-- The limit on the body that is read (bytes). A request exceeding it gets 400, and the handler is not called. -/
 def maxBodyBytes : UInt64 := 1024 * 1024
 
-/-- The response's Content-Type. The first valid value the handler set, or `text/plain; charset=utf-8` if none. -/
+/-- The response's Content-Type: the first Content-Type value the handler set, when it is a valid header value;
+    otherwise (none set, or the first one invalid) `text/plain; charset=utf-8`. A later value is never used. -/
 def contentTypeOf (r : Response) : Std.Http.Header.Value :=
   ((r.headers.find? (·.1 == .contentType)).bind fun h => Std.Http.Header.Value.ofString? h.2).getD
     (Std.Http.Header.Value.ofString! "text/plain; charset=utf-8")
@@ -92,17 +93,20 @@ def responseBuilder (r : Response) : Std.Http.Response.Builder :=
         | none => builder)
     ((Std.Http.Response.withStatus r.status).header Std.Http.Header.Name.contentType (contentTypeOf r))
 
-/-- Turn the handler's response into an HTTP response. The status code, allowed headers and body are exactly what the
-    handler returned. -/
+/-- Turn the handler's response into an HTTP response. The status code and the body (its UTF-8 bytes) are what the
+    handler returned; the headers are those `responseBuilder` builds from the handler's (see its docstring). -/
 def toHttpResponse (r : Response) : Async (Std.Http.Response Std.Http.Body.Full) := do
   let full ← Std.Http.Body.Full.ofByteArray r.body.toUTF8
   pure ((responseBuilder r).body full)
 
-/-- Start the HTTP server on `port` on all interfaces and wait until it stops. -/
-def serve (port : UInt16) (handler : Std.Http.Server.StatelessHandler) : IO Unit := do
+/-- Start the HTTP server on `port` on all interfaces, run `onListening` once the listener is bound, and wait until it
+    stops. -/
+def serve (port : UInt16) (handler : Std.Http.Server.StatelessHandler) (onListening : IO Unit := pure ()) :
+    IO Unit := do
   let addr : Std.Net.SocketAddress := .v4 ⟨Std.Net.IPv4Addr.ofParts 0 0 0 0, port⟩
   Async.block do
     let server ← Std.Http.Server.serve addr handler
+    onListening
     server.waitShutdown
 
 end Nyxis.Http

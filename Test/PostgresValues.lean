@@ -31,6 +31,9 @@ nyxis_schema schema from "values-fixture.cedarschema"
 nyxis_policies policies from "values-fixture.cedar"
 nyxis_postgres_shape shape from "values-fixture.cedarschema"
 
+/-- info: 'Test.PostgresValues.shape.compiled' depends on axioms: [propext, Classical.choice, Quot.sound] -/
+#guard_msgs in #print axioms shape.compiled
+
 /-! ## Building values -/
 
 def userT : EntityType := ⟨"User", []⟩
@@ -169,7 +172,7 @@ structure Context where
 
 def Context.request (ctx : Context) (p : Principal) (method : Std.Http.Method) (path : String)
     (body : String := "") : IO Http.Response :=
-  if ctx.staged then PostgresRun.handleStaged ctx.conninfo app shape {} ⟨p, gen, { method, path, body }, [], none⟩
+  if ctx.staged then PostgresRun.handleStaged PostgresRun.ungated ctx.conninfo app shape {} ⟨p, gen, { method, path, body }, [], none⟩
   else PostgresRun.handle ctx.conninfo app shape ⟨p, gen, { method, path, body }, [], none⟩
 
 /-- Matches the status code and (if given) the body of one request. -/

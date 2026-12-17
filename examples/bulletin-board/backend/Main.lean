@@ -11,6 +11,15 @@ Credentials come only from the environment; startup performs no DDL or data seed
 -- replacement of `Server.deployment.sources` fails here at build time.
 example : BulletinBoard.Server.deployment.sources = BulletinBoard.Approved.sources := rfl
 
+-- The theorem about this application concludes with the core's `AuthorizationSafety` (the nine properties, each stated
+-- next to its reading) for the App built from the declared sources; it does not restate them as a conjunction chain.
+run_cmd do
+  let type := (← Lean.getConstInfo ``BulletinBoard.Approved.authorization_safety).type
+  unless type.getForallBody.getAppFn.isConstOf ``Nyxis.Runtime.AuthorizationSafety do
+    throwError "BulletinBoard.Approved.authorization_safety must conclude with Nyxis.Runtime.AuthorizationSafety"
+  if type.getUsedConstants.contains ``And then
+    throwError "BulletinBoard.Approved.authorization_safety writes out a conjunction"
+
 -- Keep the concrete declaration and deployment axiom checks with this application.
 run_cmd do
   for n in [``BulletinBoard.Approved.app_schema, ``BulletinBoard.Approved.app_policies,
@@ -25,25 +34,12 @@ run_cmd do
 #print axioms BulletinBoard.Server.serve_handler
 #print axioms BulletinBoard.Server.readAll_response
 
-def main (args : List String) : IO Unit := do
-  let port : UInt16 ← match args with
-    | [] => pure 8080
-    | [s] => match s.toNat? with
-      | some n =>
-        if 0 < n && n ≤ 65535 then pure n.toUInt16
-        else throw (IO.userError "port out of range")
-      | none => throw (IO.userError "port is not a number")
-    | _ => throw (IO.userError "usage: sample [port]")
-  let some conninfo ← IO.getEnv "NYXIS_DATABASE_URL"
-    | throw (IO.userError "NYXIS_DATABASE_URL is required")
-  if conninfo.trimAscii.isEmpty || conninfo.contains '\x00' then
-    throw (IO.userError "NYXIS_DATABASE_URL is invalid")
-  let some issuer ← IO.getEnv "NYXIS_SUPABASE_ISSUER"
-    | throw (IO.userError "NYXIS_SUPABASE_ISSUER is required")
-  if (Nyxis.Internal.JwksFetch.urlOfIssuer issuer).isNone then
-    throw (IO.userError "NYXIS_SUPABASE_ISSUER is invalid")
+def main (args : List String) : IO UInt32 := Nyxis.Internal.Log.run do
+  let port ← Nyxis.Internal.Startup.port args
+  let conninfo ← Nyxis.Internal.Startup.required "NYXIS_DATABASE_URL"
+  let issuer ← Nyxis.Internal.Startup.requiredWith "NYXIS_SUPABASE_ISSUER"
+    (fun s => (Nyxis.Internal.JwksFetch.urlOfIssuer s).isSome)
   let cors ← match Nyxis.Internal.Cors.parse ((← IO.getEnv "NYXIS_CORS_ORIGINS").getD "") with
     | .ok config => pure config
-    | .error message => throw (IO.userError message)
-  IO.println s!"nyxis sample: PostgreSQL backend, listening on port {port}"
+    | .error _ => Nyxis.Internal.Log.refuse (.invalid "NYXIS_CORS_ORIGINS")
   BulletinBoard.Server.serve port conninfo issuer BulletinBoard.router cors

@@ -539,7 +539,7 @@ end
     < 16) × number of tokens is enough fuel. -/
 def exprFuel (tokens : Nat) : Nat := 16 * (tokens + 1)
 
-def parseExprTop : P Expr := do parseExpr (exprFuel (← get).toks.size)
+def parseExprTop : P Expr := do parseExpr (exprFuel (← get).size)
 
 /-! ## Policies -/
 
@@ -674,7 +674,7 @@ def parsePoliciesAux : Nat → Nat → P (List (Pos × Policy))
 
 /-- The whole document. Duplicate policy IDs are rejected. -/
 def parseDocument : P Policies := do
-  let ps ← parsePoliciesAux ((← get).toks.size + 1) 0
+  let ps ← parsePoliciesAux ((← get).size + 1) 0
   if let some d := firstDuplicate (ps.map (·.2.id)) then
     let dpos := ((ps.reverse.find? (·.2.id == d)).map (·.1)).getD ⟨1, 1⟩
     failAt dpos s!"duplicate policy ID \"{d}\""
@@ -682,10 +682,10 @@ def parseDocument : P Policies := do
 
 /-- Builds `Policies` from a Cedar policy document (human-readable format). On failure, an error with a position. -/
 def parse (s : String) : Except CedarLex.Error Policies := do
-  runToEnd parseDocument (← tokenize s) s "document"
+  runToEnd parseDocument (← tokenize s).toList (endPos s) "document"
 
 /-- Parses a single expression (for checks). -/
 def parseExpression (s : String) : Except CedarLex.Error Expr := do
-  runToEnd parseExprTop (← tokenize s) s "expression"
+  runToEnd parseExprTop (← tokenize s).toList (endPos s) "expression"
 
 end Nyxis.CedarPolicy

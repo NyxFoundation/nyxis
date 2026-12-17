@@ -75,9 +75,11 @@ with tempfile.TemporaryDirectory(prefix='nyxis-jwks-probe-') as tmp, \
             result = subprocess.run([str(binary), f'{scheme}://{host}:{port}/auth/v1'],
                                     capture_output=True, env=child_env, timeout=15)
             elapsed = time.monotonic() - started
-            assert result.returncode == 0 and result.stderr == b'', (name, result.returncode)
+            assert result.returncode == 0, (name, result.returncode)
             assert result.stdout in (b'accepted\n', b'rejected\n'), name
             accepted = result.stdout == b'accepted\n'
+            # A failed fetch writes exactly its fixed log class; a successful one writes nothing.
+            assert result.stderr == (b'' if accepted else b'nyxis jwks: unavailable\n'), name
             assert accepted == expected, name
             if mode == 'redirect':
                 assert state['requests'] - before == 1
@@ -101,5 +103,5 @@ with tempfile.TemporaryDirectory(prefix='nyxis-jwks-probe-') as tmp, \
         missing_env['PATH'] = str(root / 'absent')
         result = subprocess.run([str(binary), f'https://localhost:{port}/auth/v1'],
                                 capture_output=True, env=missing_env, timeout=3)
-        assert result.returncode == 0 and result.stdout == b'rejected\n' and result.stderr == b''
+        assert result.returncode == 0 and result.stdout == b'rejected\n' and result.stderr == b'nyxis jwks: unavailable\n'
         print('14 Lean/curl transport cases passed')
